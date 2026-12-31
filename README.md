@@ -1,13 +1,20 @@
 # panefly
 
-Pure Rust Windows 11 desktop AI agent (single binary, ~2.9 MB release, no Python, no Electron, no autostart).
+Pure Rust Windows 11 desktop AI agent (single ~3.15 MB binary, no Python, no Electron, no autostart).
+
+## Download
+
+Grab `panefly-v0.1.0-windows-x64.zip` from [Releases](https://github.com/niko-vr/panefly/releases) (or build from source with `cargo build --release`). The executable is unsigned, so Windows SmartScreen may warn on first run.
 
 ## Modules (`src/`)
 
 - `config.rs` — loads `TEAMBUFF_API_KEY` / `TEAMBUFF_BASE_URL` from env or OpenCode's `providers.teambuff.settings` without printing keys.
+- `i18n.rs` — EN/RU localization auto-detected from Windows UI language (`GetUserDefaultUILanguage`), overrideable via `--lang en|ru` or `PANEFLY_LANG`, with live `EN`/`RU` toggle in both UI windows.
 - `safety.rs` — double-Esc `KillSwitch` (`update_double_press` pure state machine + 2ms poller), `PrivacyGuard` blackout detection (password managers, RU/BY banks, Gosuslugi, Windows Security), `redact_secrets`, `requires_human_confirm`.
 - `sandbox.rs` — isolated hidden Win32 desktop (`CreateDesktopW`, never calls `SwitchDesktop`/`SendInput`/`SetCursorPos`) with its own worker thread (`SetThreadDesktop`), own virtual cursor, own focus, own internal clipboard (`EM_GETSEL`/`EM_REPLACESEL`), `PrintWindow(PW_RENDERFULLCONTENT)` canvas capture with sensitive-window blackout + Guide ring, UIA-first element invocation with Win32 `BM_CLICK`/`WM_SETTEXT` fallback, and synchronous `SendMessageTimeoutW(WM_CHAR)` Cyrillic input.
-- `viewer.rs` — native resizable Win32 viewer window (`panefly sandbox view`) with dark toolbar (`Пауза`/`Пуск`, `Обновить`, `Снимок`), bilinear letterboxed canvas scaling, accurate click/move/wheel/Unicode/shortcut forwarding (never calls `SwitchDesktop` or touches user clipboard), daemon IPC attach or standalone mode, plus headless `--smoke-out` renderer check.
+- `viewer.rs` — native resizable Win32 viewer window (`panefly sandbox view`) with EN/RU dark toolbar (`Pause`/`Resume`, `Refresh`, `Snapshot`, `EN`/`RU`), bilinear letterboxed canvas scaling, accurate click/move/wheel/Unicode/shortcut forwarding (never calls `SwitchDesktop` or touches user clipboard), daemon IPC attach or standalone mode, plus headless `--smoke-out` renderer check.
+- `bar.rs` — native Win32 floating chat bar (`panefly ui`) with draggable header, `Sandbox`/`Screen` mode toggle, `View`, `EN`/`RU`, native Cyrillic-safe `EDIT` input (`Enter` to run), background Layer-0 + `teambuff` streaming runner, `Say` (SAPI5 TTS), and double-Esc kill switch, plus headless `--smoke-out` renderer check.
+- `voice.rs` — pure-Rust Windows voice I/O: offline TTS via SAPI5 COM `IDispatch` (`panefly voice speak`, `--wav` file output), 16 kHz mono PCM16 mic capture via `winmm.dll`, and OpenAI-compatible `/v1/audio/transcriptions` STT upload (`PANEFLY_STT_URL` / `PANEFLY_STT_API_KEY` / `OPENAI_API_KEY`).
 - `display.rs` — Per-Monitor DPI v2, monitor enumeration, Parsec VDD IOCTL session (`ADD`, `REMOVE`, `UPDATE`, `VERSION`, 50 ms keepalive, `add_display_and_wait`, `move_window_to_monitor`) ported from `tools/windowspc-mcp`.
 - `capture.rs` — DXGI Desktop Duplication (`B8G8R8A8_UNORM`), skips empty `LastPresentTime == 0` frames, falls back to GDI on static timeout/all-black frame, applies PrivacyGuard blackout before encoding.
 - `uia.rs` — Windows UI Automation tree (`#1..#N`), background `Invoke`/`Toggle`/`Value`/`SetFocus` without moving the physical cursor.
@@ -15,15 +22,19 @@ Pure Rust Windows 11 desktop AI agent (single binary, ~2.9 MB release, no Python
 - `router.rs` — Layer 0 instant local command parser (Russian & English, <50 µs, no API).
 - `overlay.rs` — non-activating click-through Win32 layered ring overlay (`UpdateLayeredWindow`, `WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST`).
 - `ipc.rs` — localhost authenticated TCP door (`%LOCALAPPDATA%\panefly\door`) with user-only SDDL ACL and 32-byte `BCryptGenRandom` key (adapted from `VenTheZone/petrunner`'s `door_windows.rs`).
-- `brain/` — compact Freefall-style command DSL, line-by-line SSE streaming client for `teambuff` (`gpt-6.1-terra`, fallback `gpt-6-luna`), and pluggable Layer 2 WebSocket stub for `google/gemini-live-1`.
+- `brain/` — compact Freefall-style command DSL, line-by-line SSE streaming client for `teambuff` (`gpt-6.1-terra`, fallback `gpt-6-luna`), and Layer 2 Gemini Live WebSocket client (`realtime_ws.rs`, `setup` + `contextWindowCompression` + `sessionResumption` + `realtimeInput` + `toolCall`/`toolResponse`, configurable via `PANEFLY_REALTIME_WS_URL`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`).
 - `mcp.rs` — stdio JSON-RPC 2.0 MCP server (29 tools: 13 desktop + 16 isolated `sandbox_*`).
-- `main.rs` — unified CLI (`doctor`, `bench`, `daemon`, `ui`, `mcp`, `capture`, `elements`, `press`, `type`, `hotkey`, `guide`, `local`, `run`, `sandbox`, `vdd`, `ping`).
+- `main.rs` — unified CLI (`doctor`, `bench`, `daemon`, `ui`, `voice`, `live`, `mcp`, `capture`, `elements`, `press`, `type`, `hotkey`, `guide`, `local`, `run`, `sandbox`, `vdd`, `ping`).
 
 ## Quick commands
 
 ```powershell
 cargo build --release
 .\target\release\panefly.exe doctor
+.\target\release\panefly.exe ui
+.\target\release\panefly.exe sandbox view
+.\target\release\panefly.exe voice status
+.\target\release\panefly.exe live status
 .\target\release\panefly.exe bench
 .\target\release\panefly.exe mcp
 ```
@@ -55,8 +66,21 @@ cargo build --release
   - Headless smoke (`--smoke-out`, `shown_on_screen: false`): rendered `1024×682` composite window (`canvas_rect: [0,42,1024,640]`, `mapped_center: [640,400]`, `mapped_toolbar: null`), bilinear scaling verified visually on Cyrillic `Ёжик «Тест» — 100 ₽` (`18 ms` capture).
   - Daemon IPC viewer backend roundtrip: `sandbox_start` → `sandbox_launch` → `sandbox_move_cursor(300,200)` → `sandbox_type_text` → `sandbox_hotkey("backspace")` → `sandbox_capture_frame` (`1280×800`, 42 KB JPEG / `56,432` b64 chars, `36.1 ms`) → `sandbox_stop` (PID terminated cleanly).
 
-## Important safety lesson & next steps
+## Verified (2027-01-01, v0.1.0)
 
-- Guard `type` and `hotkey` with an explicit foreground-HWND check (`--expect-hwnd`) before sending input: during testing, `SetForegroundWindow` failed silently and `SendInput` typed into Discord instead of Notepad.
+- Release binary: `target\release\panefly.exe` (`3,304,960` bytes / `3.15 MB`), **0 warnings**, no Python/Electron/autostart.
+- Unit tests: **14/14 passing** (`cargo test`), including `test_mock_ws_roundtrip`, `test_wav_header_and_rms`, `test_bar_layout_no_overlap`, `test_lang_parse_and_toggle`, `test_toolbar_buttons_layout`.
+- EN/RU i18n (`i18n.rs`, `viewer.rs`, `bar.rs`): verified both languages headlessly (`1-viewer.png` EN with live `10 fps`, `18 ms`, `Pause`/`Refresh`/`Snapshot`/`EN`; RU `Пауза`/`Обновить`/`Снимок`/`RU`; floating bar EN `Sandbox`/`View`/`EN`/`Run`/`Say`, RU `Песочница`/`Окно`/`RU`/`Пуск`/`Голос`).
+- Floating chat bar (`panefly ui`): native Win32 dark bar (`660×108`), rendered headlessly (`shown_on_screen: false`) with zero clipping or overlap.
+- Voice I/O (`panefly voice`):
+  - `voice status`: `tts_ok: true`, detected `Microsoft Zira Desktop - English (United States)` via SAPI5 COM `IDispatch`.
+  - `voice speak --wav`: synthesized real speech WAV (`105,852` bytes, 22,050 Hz mono 16-bit PCM, `2.40 s`, `rms=0.0923`, `peak=20645`).
+  - WinMM mic capture + HTTP `/v1/audio/transcriptions` client implemented; note that `teambuff` currently denies `whisper-1` (`403`), so STT needs `PANEFLY_STT_URL` + key or `OPENAI_API_KEY`.
+- Layer 2 WebSocket (`panefly live`): full Gemini Live `BidiGenerateContent` client (`setup`, `contextWindowCompression`, `sessionResumption`, `realtimeInput`, `toolCall`/`toolResponse`) verified against an in-process mock WS server; `live status` masks endpoint and detects `env:GEMINI_API_KEY` without printing secrets.
+
+## Known limits & next steps
+
+- Windows 11 only (built directly on Win32 `CreateDesktopW`, DXGI, UIA, `SendInput`).
+- Guard main-screen `type` and `hotkey` with an explicit foreground-HWND check (`--expect-hwnd`) before sending input: during early testing, `SetForegroundWindow` failed silently and `SendInput` typed into Discord instead of Notepad.
 - Note: never send global synthetic `Esc` while OpenCode has focus (it aborts the active shell turn).
-- Stage 4: floating UI bar, local ONNX STT/TTS, `google/gemini-live-1` WebSocket transport, and OpenCode V2 TS status plugin.
+- Local offline STT (e.g. bundled ONNX model) and OpenCode V2 TS status plugin remain optional future additions.

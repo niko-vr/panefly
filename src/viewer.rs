@@ -41,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::app_data_dir;
+use crate::i18n::Lang;
 use crate::ipc::{connect_door, door_dir, to_hex};
 use crate::sandbox::Sandbox;
 
@@ -70,6 +71,7 @@ pub struct CanvasRect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BtnId {
+    LangToggle,
     Pause,
     Refresh,
     Snapshot,
@@ -327,15 +329,16 @@ pub fn client_to_sandbox(
     ))
 }
 
-pub fn layout_toolbar_buttons(client_w: i32, paused: bool) -> Vec<ToolbarButton> {
+pub fn layout_toolbar_buttons(client_w: i32, paused: bool, lang: Lang) -> Vec<ToolbarButton> {
     let mut right = client_w - 10;
     let bh = 26;
     let by = (TOOLBAR_H - bh) / 2;
     let gap = 6;
-    let defs: [(BtnId, &str, i32); 3] = [
-        (BtnId::Snapshot, "Снимок", 78),
-        (BtnId::Refresh, "Обновить", 88),
-        (BtnId::Pause, if paused { "Пуск" } else { "Пауза" }, 70),
+    let defs: [(BtnId, &str, i32); 4] = [
+        (BtnId::LangToggle, lang.code(), 38),
+        (BtnId::Snapshot, lang.snapshot(), 82),
+        (BtnId::Refresh, lang.refresh(), 88),
+        (BtnId::Pause, lang.pause(paused), 74),
     ];
     let mut out = Vec::with_capacity(defs.len());
     for (id, label, w) in defs {
@@ -486,6 +489,7 @@ fn wide_nul(s: &str) -> Vec<u16> {
 
 struct ViewerState {
     backend: Box<dyn ViewerBackend>,
+    lang: Lang,
     frame: Option<ViewerFrame>,
     canvas_rect: CanvasRect,
     buttons: Vec<ToolbarButton>,
@@ -501,7 +505,7 @@ struct ViewerState {
 }
 
 impl ViewerState {
-    fn new(backend: Box<dyn ViewerBackend>) -> Self {
+    fn new(backend: Box<dyn ViewerBackend>, lang: Lang) -> Self {
         let ui_font = unsafe {
             let face = wide_nul("Segoe UI");
             CreateFontW(
@@ -524,6 +528,7 @@ impl ViewerState {
         };
         Self {
             backend,
+            lang,
             frame: None,
             canvas_rect: CanvasRect {
                 x: 0,
@@ -551,25 +556,26 @@ impl ViewerState {
             }
         }
         if let Some(ref err) = self.last_error {
-            return format!("Panefly [{}] · ошибка: {err}", self.backend.source_label());
+            return self.lang.error_prefix(self.backend.source_label(), err);
         }
         if let Some(ref f) = self.frame {
-            let state_tag = if self.paused { "ПАУЗА" } else { "LIVE" };
             format!(
-                "Panefly · {} [{} · {}] · {}×{} · {} окн. · {:.0} fps · {:.0} мс · ({},{})",
+                "Panefly · {} [{} · {}] · {}×{} · {} {} · {:.0} fps · {:.0} {} · ({},{})",
                 f.desktop_name,
                 self.backend.source_label(),
-                state_tag,
+                self.lang.state_tag(self.paused),
                 f.width,
                 f.height,
                 f.window_count,
+                self.lang.win_short(),
                 self.fps_ema,
                 f.capture_ms,
+                self.lang.ms_short(),
                 f.cursor_x,
                 f.cursor_y
             )
         } else {
-            format!("Panefly [{}] · ожидание кадра...", self.backend.source_label())
+            self.lang.waiting_frame(self.backend.source_label())
         }
     }
 
@@ -600,7 +606,10 @@ impl ViewerState {
 
     fn save_snapshot(&mut self) {
         let Some(ref f) = self.frame else {
-            self.flash_msg = Some(("Нет кадра для сохранения".to_string(), Instant::now() + Duration::from_secs(2)));
+            self.flash_msg = Some((
+                self.lang.no_frame().to_string(),
+                Instant::now() + Duration::from_secs(2),
+            ));
             return;
         };
         let dir = app_data_dir().join("shots");
@@ -618,13 +627,13 @@ impl ViewerState {
             }) {
             Ok(p) => {
                 self.flash_msg = Some((
-                    format!("Сохранено: {}", p.display()),
+                    self.lang.saved_prefix(&p.display().to_string()),
                     Instant::now() + Duration::from_secs(3),
                 ));
             }
             Err(e) => {
                 self.flash_msg = Some((
-                    format!("Ошибка снимка: {e}"),
+                    self.lang.snapshot_err(&e.to_string()),
                     Instant::now() + Duration::from_secs(3),
                 ));
             }
@@ -637,7 +646,7 @@ impl ViewerState {
     fn render(&mut self, hdc_target: windows::Win32::Graphics::Gdi::HDC, cw: i32, ch: i32, return_bgra: bool) -> Option<Vec<u8>> {
         let cw = cw.max(1);
         let ch = ch.max(1);
-        let buttons = layout_toolbar_buttons(cw, self.paused);
+        let buttons = layout_toolbar_buttons(cw, self.paused, self.lang);
         self.buttons = buttons.clone();
         let canvas_rect = if let Some(ref f) = self.frame {
             compute_canvas_rect(cw, ch, f.width, f.height)
@@ -913,6 +922,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if msg == WM_LBUTTONDOWN {
                 if let Some(btn) = state.buttons.iter().find(|b| b.contains(px, py)).cloned() {
                     match btn.id {
+                        BtnId::LangToggle => {
+                            state.lang = state.lang.toggle();
+                            let t = wide_nul(&state.lang.viewer_title(state.backend.source_label()));
+                            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                                hwnd,
+                                PCWSTR(t.as_ptr()),
+                            );
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                         BtnId::Pause => {
                             state.paused = !state.paused;
                             let _ = InvalidateRect(hwnd, None, false);
@@ -1072,6 +1090,7 @@ pub fn run_viewer(
     width: u32,
     height: u32,
     launch_exe: Option<&str>,
+    lang: Lang,
 ) -> Result<()> {
     let backend: Box<dyn ViewerBackend> = if !standalone {
         if let Ok(mut db) = DaemonBackend::connect() {
@@ -1103,10 +1122,10 @@ pub fn run_viewer(
     let init_h = (((init_w as f64) * (height as f64 / width.max(1) as f64)).round() as i32
         + TOOLBAR_H)
         .min(780);
-    let title = format!("Panefly — экран агента [{}]", backend.source_label());
+    let title = lang.viewer_title(backend.source_label());
     let hwnd = create_viewer_window(&title, init_w, init_h)?;
 
-    let mut state = Box::new(ViewerState::new(backend));
+    let mut state = Box::new(ViewerState::new(backend, lang));
     state.refresh();
     let state_ptr = &mut *state as *mut ViewerState;
 
@@ -1132,8 +1151,8 @@ pub fn run_viewer(
 /// attaches a live isolated sandbox (Notepad + Guide ring), renders the exact composite
 /// viewer surface (toolbar + text + buttons + letterboxed canvas) to a PNG file, checks
 /// coordinate mapping, and cleans everything up without disturbing the user's screen.
-pub fn smoke_test_viewer(out_path: &str) -> Result<serde_json::Value> {
-    let sb = Sandbox::start("PaneflyViewerSmoke", 1280, 800)?;
+pub fn smoke_test_viewer(out_path: &str, lang: Lang) -> Result<serde_json::Value> {
+    let sb = Sandbox::start("PaneflyDesktop", 1280, 800)?;
     let np = sb.launch(
         "C:\\Windows\\system32\\notepad.exe".to_string(),
         vec![],
@@ -1143,14 +1162,20 @@ pub fn smoke_test_viewer(out_path: &str) -> Result<serde_json::Value> {
     if let Some(h) = np.hwnd {
         let _ = sb.set_window_bounds(h, 48, 48, 760, 480);
         std::thread::sleep(Duration::from_millis(180));
-        let _ = sb.type_text("Окно просмотра работает! Ёжик «Тест» — 100 ₽", Some(h));
+        let sample = match lang {
+            Lang::En => "Hidden desktop live! Cyrillic OK: Ёжик «Тест» — 100 ₽",
+            Lang::Ru => "Окно просмотра работает! Ёжик «Тест» — 100 ₽",
+        };
+        let _ = sb.type_text(sample, Some(h));
         let _ = sb.guide_circle(420, 260, 46);
     }
 
     let cw = 1024i32;
     let ch = 682i32;
     let hwnd = create_viewer_window("Panefly Smoke", cw, ch)?;
-    let mut state = ViewerState::new(Box::new(LocalBackend::new(sb)));
+    let mut state = ViewerState::new(Box::new(LocalBackend::new(sb)), lang);
+    state.refresh();
+    std::thread::sleep(Duration::from_millis(65));
     state.refresh();
     state.hover_btn = Some(BtnId::Pause);
 
@@ -1223,12 +1248,20 @@ mod tests {
 
     #[test]
     fn test_toolbar_buttons_layout() {
-        let btns = layout_toolbar_buttons(1024, false);
-        assert_eq!(btns.len(), 3);
-        assert!(btns.iter().all(|b| b.x >= 0 && b.x + b.w <= 1024));
-        assert_eq!(btns[2].label, "Пауза");
-        let paused = layout_toolbar_buttons(1024, true);
-        assert_eq!(paused[2].label, "Пуск");
+        let ru = layout_toolbar_buttons(1024, false, Lang::Ru);
+        assert_eq!(ru.len(), 4);
+        assert!(ru.iter().all(|b| b.x >= 0 && b.x + b.w <= 1024));
+        assert_eq!(ru[0].label, "RU");
+        assert_eq!(ru[3].label, "Пауза");
+        let ru_paused = layout_toolbar_buttons(1024, true, Lang::Ru);
+        assert_eq!(ru_paused[3].label, "Пуск");
+
+        let en = layout_toolbar_buttons(1024, false, Lang::En);
+        assert_eq!(en[0].label, "EN");
+        assert_eq!(en[1].label, "Snapshot");
+        assert_eq!(en[2].label, "Refresh");
+        assert_eq!(en[3].label, "Pause");
+        assert_eq!(layout_toolbar_buttons(1024, true, Lang::En)[3].label, "Resume");
     }
 
     #[test]

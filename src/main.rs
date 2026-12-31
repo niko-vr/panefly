@@ -1,7 +1,9 @@
+mod bar;
 mod brain;
 mod capture;
 mod config;
 mod display;
+mod i18n;
 mod input;
 mod ipc;
 mod mcp;
@@ -11,6 +13,7 @@ mod safety;
 mod sandbox;
 mod uia;
 mod viewer;
+mod voice;
 
 use anyhow::{anyhow, Result};
 use serde_json::json;
@@ -45,7 +48,9 @@ async fn main() -> Result<()> {
         "bench" => cmd_bench().await,
         "mcp" => mcp::run_stdio_mcp().await,
         "daemon" => cmd_daemon().await,
-        "ui" => cmd_ui(),
+        "ui" => cmd_ui(&args[1..]),
+        "voice" => cmd_voice(&args[1..]).await,
+        "live" => cmd_live(&args[1..]).await,
         "capture" => cmd_capture(&args[1..]),
         "elements" => cmd_elements(&args[1..]),
         "press" => cmd_press(&args[1..]),
@@ -77,7 +82,9 @@ Usage:
   panefly doctor                              Check Parsec VDD, DPI, monitors, DXGI/GDI, UIA, teambuff (no secrets printed)
   panefly bench                               Measure capture, UIA, Layer-0, and teambuff streaming latencies
   panefly daemon                              Run localhost authenticated IPC daemon (door_windows-style ACL + key)
-  panefly ui                                  Status / Guide overlay mode (non-activating)
+  panefly ui [--lang en|ru] [--smoke-out F]   Open native floating chat bar UI (or headless PNG smoke test)
+  panefly voice [status|speak|listen]         Windows SAPI5 TTS + WinMM mic recording / STT upload
+  panefly live [status|ask <text...>]         Layer 2 Gemini Live WebSocket client status / single turn
   panefly mcp                                 Run stdio JSON-RPC 2.0 MCP server for OpenCode
   panefly capture [--monitor N] [--out FILE]  Capture screenshot (DXGI->GDI fallback + PrivacyGuard blackout)
   panefly elements [--hwnd H | --title T]     List UIA elements #1..#N
@@ -87,7 +94,7 @@ Usage:
   panefly guide --x X --y Y [--r R] [--ms M]  Show click-through Guide ring overlay without stealing focus
   panefly local <command...>                  Run Layer-0 instant local command (<50ms, no LLM)
   panefly sandbox test [--out FILE]           Run isolated hidden-desktop self-test (zero screen/mouse/focus/clipboard impact)
-  panefly sandbox view [options]              Open native viewer window for the agent's screen (--standalone, --launch EXE, --smoke-out FILE)
+  panefly sandbox view [options]              Open native viewer window (--standalone, --lang en|ru, --launch EXE, --smoke-out FILE)
   panefly sandbox <cmd> [...]                 Control daemon sandbox (start|status|windows|launch|capture|stop)
   panefly vdd [status|test-add]               Check or test Parsec VDD virtual monitor
   panefly run [--guide|--act] [--model M] <goal...>",
@@ -167,6 +174,7 @@ async fn cmd_doctor() -> Result<()> {
             "deep_model": config.deep_model,
             "probe": teambuff_probe
         },
+        "voice": voice::voice_status(&config),
         "realtime_layer2": rt
     });
 
@@ -496,19 +504,137 @@ async fn cmd_daemon() -> Result<()> {
     Ok(())
 }
 
-fn cmd_ui() -> Result<()> {
-    let mons = enumerate_monitors();
-    let vdd = probe_vdd();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "mode": "ui",
-            "note": "Headless status check: click-through Guide overlay available via `panefly guide` and MCP `guide_circle`. Full floating bar planned next.",
-            "monitors": mons,
-            "parsec_vdd": vdd
-        }))?
-    );
-    Ok(())
+fn cmd_ui(args: &[String]) -> Result<()> {
+    let mut lang_override: Option<String> = None;
+    let mut smoke_out: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lang" if i + 1 < args.len() => {
+                lang_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--smoke-out" if i + 1 < args.len() => {
+                smoke_out = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let lang = i18n::Lang::detect(lang_override.as_deref());
+    if let Some(out) = smoke_out {
+        let res = bar::smoke_test_bar(&out, lang)?;
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        return Ok(());
+    }
+    bar::run_bar(lang)
+}
+
+async fn cmd_voice(args: &[String]) -> Result<()> {
+    let cfg = Config::load();
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "status" => {
+            println!("{}", serde_json::to_string_pretty(&voice::voice_status(&cfg))?);
+            Ok(())
+        }
+        "speak" => {
+            let mut wav_out: Option<String> = None;
+            let mut parts = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "--wav" && i + 1 < args.len() {
+                    wav_out = Some(args[i + 1].clone());
+                    i += 2;
+                } else {
+                    parts.push(args[i].as_str());
+                    i += 1;
+                }
+            }
+            let text = parts.join(" ");
+            if text.trim().is_empty() {
+                return Err(anyhow!("usage: panefly voice speak [--wav FILE] <text...>"));
+            }
+            if let Some(p) = wav_out {
+                let bytes = voice::speak_to_wav(&text, std::path::Path::new(&p))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "wav": p,
+                        "bytes": bytes,
+                        "backend": "windows-sapi5"
+                    }))?
+                );
+            } else {
+                voice::speak_blocking(&text)?;
+                println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "backend": "windows-sapi5"}))?);
+            }
+            Ok(())
+        }
+        "listen" => {
+            let mut secs = 4.0f64;
+            let mut lang_hint: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--seconds" if i + 1 < args.len() => {
+                        secs = args[i + 1].parse().unwrap_or(secs);
+                        i += 2;
+                    }
+                    "--lang" if i + 1 < args.len() => {
+                        lang_hint = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let samples = voice::record_mic_pcm16(Duration::from_secs_f64(secs.clamp(0.5, 30.0)))?;
+            let rms = voice::rms_energy(&samples);
+            let wav = voice::encode_wav_pcm16(&samples, 16_000);
+            let text = voice::transcribe_wav(&cfg, &wav, lang_hint.as_deref()).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "samples": samples.len(),
+                    "rms": rms,
+                    "text": text
+                }))?
+            );
+            Ok(())
+        }
+        _ => Err(anyhow!("usage: panefly voice [status|speak [--wav FILE] <text...>|listen [--seconds N] [--lang ru|en]]")),
+    }
+}
+
+async fn cmd_live(args: &[String]) -> Result<()> {
+    let cfg = Config::load();
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let rt_cfg = brain::realtime_ws::RealtimeConfig::load(&cfg.live_model);
+    match sub {
+        "status" => {
+            println!("{}", serde_json::to_string_pretty(&rt_cfg.status())?);
+            Ok(())
+        }
+        "ask" => {
+            let prompt = args[1..].join(" ");
+            if prompt.trim().is_empty() {
+                return Err(anyhow!("usage: panefly live ask <text...>"));
+            }
+            let res = brain::realtime_ws::ask_once(
+                &rt_cfg,
+                "You are Panefly, a concise Windows desktop assistant.",
+                &prompt,
+                None,
+                Duration::from_secs(20),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            Ok(())
+        }
+        _ => Err(anyhow!("usage: panefly live [status|ask <text...>]")),
+    }
 }
 
 fn cmd_capture(args: &[String]) -> Result<()> {
@@ -988,6 +1114,7 @@ fn cmd_sandbox(args: &[String]) -> Result<()> {
             let mut height = 800u32;
             let mut launch_exe: Option<String> = None;
             let mut smoke_out: Option<String> = None;
+            let mut lang_override: Option<String> = None;
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1015,15 +1142,20 @@ fn cmd_sandbox(args: &[String]) -> Result<()> {
                         smoke_out = Some(args[i + 1].clone());
                         i += 2;
                     }
+                    "--lang" if i + 1 < args.len() => {
+                        lang_override = Some(args[i + 1].clone());
+                        i += 2;
+                    }
                     _ => i += 1,
                 }
             }
+            let lang = i18n::Lang::detect(lang_override.as_deref());
             if let Some(out) = smoke_out {
-                let res = viewer::smoke_test_viewer(&out)?;
+                let res = viewer::smoke_test_viewer(&out, lang)?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
                 return Ok(());
             }
-            viewer::run_viewer(standalone, &name, width, height, launch_exe.as_deref())
+            viewer::run_viewer(standalone, &name, width, height, launch_exe.as_deref(), lang)
         }
         "stop" => {
             let resp = daemon_rpc(json!({"t": "sandbox_stop"}))?;
