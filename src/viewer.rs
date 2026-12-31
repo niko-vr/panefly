@@ -1,0 +1,1242 @@
+//! Native Win32 viewer window for the isolated agent desktop (`panefly sandbox view`).
+//!
+//! Displays the live hidden-desktop canvas inside a regular resizable window on the user's screen
+//! and forwards clicks, cursor movement, wheel scroll, Unicode/Cyrillic typing, and shortcuts
+//! back into the sandbox without ever calling `SwitchDesktop` or touching the user's clipboard.
+//!
+//! Closing the window detaches cleanly (leaves a daemon-owned sandbox running; stops a local
+//! standalone sandbox owned by the viewer itself).
+
+use anyhow::{anyhow, Result};
+use base64::Engine;
+use image::{ImageBuffer, Rgb};
+use serde_json::json;
+use std::ffi::c_void;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, InvalidateRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10,
+    VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRect, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage,
+    RegisterClassW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW, MSG, SW_SHOW, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SIZE, WM_TIMER,
+    WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+};
+
+use crate::config::app_data_dir;
+use crate::ipc::{connect_door, door_dir, to_hex};
+use crate::sandbox::Sandbox;
+
+const TOOLBAR_H: i32 = 42;
+const TIMER_REFRESH_ID: usize = 1;
+const REFRESH_MS: u32 = 80; // ~12.5 fps
+
+#[derive(Debug, Clone)]
+pub struct ViewerFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub window_count: usize,
+    pub desktop_name: String,
+    pub capture_ms: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanvasRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtnId {
+    Pause,
+    Refresh,
+    Snapshot,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolbarButton {
+    pub id: BtnId,
+    pub label: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl ToolbarButton {
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+pub trait ViewerBackend {
+    fn source_label(&self) -> &str;
+    fn fetch_frame(&mut self) -> Result<ViewerFrame>;
+    fn click_xy(&mut self, x: i32, y: i32, button: &str, clicks: u32) -> Result<()>;
+    fn move_cursor(&mut self, x: i32, y: i32) -> Result<()>;
+    fn scroll(&mut self, delta_lines: i32, x: i32, y: i32) -> Result<()>;
+    fn type_text(&mut self, text: &str) -> Result<()>;
+    fn hotkey(&mut self, combo: &str) -> Result<()>;
+}
+
+pub struct LocalBackend {
+    sandbox: Sandbox,
+}
+
+impl LocalBackend {
+    pub fn new(sandbox: Sandbox) -> Self {
+        Self { sandbox }
+    }
+}
+
+impl ViewerBackend for LocalBackend {
+    fn source_label(&self) -> &str {
+        "local"
+    }
+
+    fn fetch_frame(&mut self) -> Result<ViewerFrame> {
+        let frame = self.sandbox.capture()?;
+        let status = self.sandbox.status()?;
+        Ok(ViewerFrame {
+            width: frame.width,
+            height: frame.height,
+            rgb: frame.rgb,
+            cursor_x: status.cursor_x,
+            cursor_y: status.cursor_y,
+            window_count: status.window_count,
+            desktop_name: status.desktop_name,
+            capture_ms: frame.meta.capture_ms,
+        })
+    }
+
+    fn click_xy(&mut self, x: i32, y: i32, button: &str, clicks: u32) -> Result<()> {
+        let _ = self.sandbox.click_xy(x, y, button, clicks)?;
+        Ok(())
+    }
+
+    fn move_cursor(&mut self, x: i32, y: i32) -> Result<()> {
+        let _ = self.sandbox.move_cursor(x, y)?;
+        Ok(())
+    }
+
+    fn scroll(&mut self, delta_lines: i32, x: i32, y: i32) -> Result<()> {
+        let _ = self.sandbox.scroll(delta_lines, Some(x), Some(y))?;
+        Ok(())
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        let _ = self.sandbox.type_text(text, None)?;
+        Ok(())
+    }
+
+    fn hotkey(&mut self, combo: &str) -> Result<()> {
+        let _ = self.sandbox.hotkey(combo, None)?;
+        Ok(())
+    }
+}
+
+pub struct DaemonBackend {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl DaemonBackend {
+    pub fn connect() -> Result<Self> {
+        let dir = door_dir();
+        let (stream, key) = connect_door(&dir)?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut writer = stream.try_clone()?;
+        let mut reader = BufReader::new(stream);
+        writeln!(writer, "{}", json!({"key": to_hex(&key)}))?;
+        writer.flush()?;
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let auth: serde_json::Value = serde_json::from_str(&line)?;
+        if auth.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(anyhow!("daemon auth failed: {auth}"));
+        }
+        Ok(Self { writer, reader })
+    }
+
+    fn rpc(&mut self, payload: serde_json::Value) -> Result<serde_json::Value> {
+        writeln!(self.writer, "{payload}")?;
+        self.writer.flush()?;
+        let mut line = String::new();
+        let n = self.reader.read_line(&mut line)?;
+        if n == 0 {
+            return Err(anyhow!("daemon disconnected"));
+        }
+        let val: serde_json::Value = serde_json::from_str(&line)?;
+        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let err = val
+                .get("err")
+                .and_then(|e| e.as_str())
+                .unwrap_or("daemon error");
+            return Err(anyhow!("{err}"));
+        }
+        Ok(val)
+    }
+
+    pub fn has_active_sandbox(&mut self) -> bool {
+        self.rpc(json!({"t": "sandbox_status"}))
+            .ok()
+            .and_then(|v| v.get("status")?.get("active")?.as_bool())
+            .unwrap_or(false)
+    }
+}
+
+impl ViewerBackend for DaemonBackend {
+    fn source_label(&self) -> &str {
+        "daemon"
+    }
+
+    fn fetch_frame(&mut self) -> Result<ViewerFrame> {
+        let resp = self.rpc(json!({"t": "sandbox_capture_frame", "quality": 76}))?;
+        let b64 = resp
+            .get("jpeg_b64")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("missing jpeg_b64 in daemon response"))?;
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(b64)?;
+        let img = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)?.to_rgb8();
+        let width = img.width();
+        let height = img.height();
+        Ok(ViewerFrame {
+            width,
+            height,
+            rgb: img.into_raw(),
+            cursor_x: resp.get("cursor_x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            cursor_y: resp.get("cursor_y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            window_count: resp.get("window_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            desktop_name: resp
+                .get("desktop_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PaneflyAgent")
+                .to_string(),
+            capture_ms: resp.get("capture_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        })
+    }
+
+    fn click_xy(&mut self, x: i32, y: i32, button: &str, clicks: u32) -> Result<()> {
+        let _ = self.rpc(json!({
+            "t": "sandbox_click_xy",
+            "x": x,
+            "y": y,
+            "button": button,
+            "clicks": clicks
+        }))?;
+        Ok(())
+    }
+
+    fn move_cursor(&mut self, x: i32, y: i32) -> Result<()> {
+        let _ = self.rpc(json!({
+            "t": "sandbox_move_cursor",
+            "x": x,
+            "y": y
+        }))?;
+        Ok(())
+    }
+
+    fn scroll(&mut self, delta_lines: i32, x: i32, y: i32) -> Result<()> {
+        let _ = self.rpc(json!({
+            "t": "sandbox_scroll",
+            "delta_lines": delta_lines,
+            "x": x,
+            "y": y
+        }))?;
+        Ok(())
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        let _ = self.rpc(json!({
+            "t": "sandbox_type_text",
+            "text": text
+        }))?;
+        Ok(())
+    }
+
+    fn hotkey(&mut self, combo: &str) -> Result<()> {
+        let _ = self.rpc(json!({
+            "t": "sandbox_hotkey",
+            "combo": combo
+        }))?;
+        Ok(())
+    }
+}
+
+pub fn compute_canvas_rect(client_w: i32, client_h: i32, src_w: u32, src_h: u32) -> CanvasRect {
+    let area_w = client_w.max(1) as f64;
+    let area_h = (client_h - TOOLBAR_H).max(1) as f64;
+    let sw = src_w.max(1) as f64;
+    let sh = src_h.max(1) as f64;
+    let scale = (area_w / sw).min(area_h / sh);
+    let draw_w = (sw * scale).round().max(1.0) as i32;
+    let draw_h = (sh * scale).round().max(1.0) as i32;
+    let x = ((area_w - draw_w as f64) * 0.5).round() as i32;
+    let y = TOOLBAR_H + ((area_h - draw_h as f64) * 0.5).round() as i32;
+    CanvasRect {
+        x,
+        y,
+        w: draw_w,
+        h: draw_h,
+    }
+}
+
+pub fn client_to_sandbox(
+    px: i32,
+    py: i32,
+    rect: CanvasRect,
+    src_w: u32,
+    src_h: u32,
+) -> Option<(i32, i32)> {
+    if rect.w <= 0 || rect.h <= 0 || src_w == 0 || src_h == 0 {
+        return None;
+    }
+    if px < rect.x || px >= rect.x + rect.w || py < rect.y || py >= rect.y + rect.h {
+        return None;
+    }
+    let rx = (px - rect.x) as f64 / rect.w as f64;
+    let ry = (py - rect.y) as f64 / rect.h as f64;
+    let sx = (rx * src_w as f64).floor() as i32;
+    let sy = (ry * src_h as f64).floor() as i32;
+    Some((
+        sx.clamp(0, src_w as i32 - 1),
+        sy.clamp(0, src_h as i32 - 1),
+    ))
+}
+
+pub fn layout_toolbar_buttons(client_w: i32, paused: bool) -> Vec<ToolbarButton> {
+    let mut right = client_w - 10;
+    let bh = 26;
+    let by = (TOOLBAR_H - bh) / 2;
+    let gap = 6;
+    let defs: [(BtnId, &str, i32); 3] = [
+        (BtnId::Snapshot, "Снимок", 78),
+        (BtnId::Refresh, "Обновить", 88),
+        (BtnId::Pause, if paused { "Пуск" } else { "Пауза" }, 70),
+    ];
+    let mut out = Vec::with_capacity(defs.len());
+    for (id, label, w) in defs {
+        let x = right - w;
+        if x >= 180 {
+            out.push(ToolbarButton {
+                id,
+                label: label.to_string(),
+                x,
+                y: by,
+                w,
+                h: bh,
+            });
+            right = x - gap;
+        }
+    }
+    out
+}
+
+fn fill_rect_bgra(buf: &mut [u8], cw: i32, ch: i32, x0: i32, y0: i32, w: i32, h: i32, bgr: [u8; 3]) {
+    let sx = x0.max(0);
+    let sy = y0.max(0);
+    let ex = (x0 + w).min(cw);
+    let ey = (y0 + h).min(ch);
+    for y in sy..ey {
+        let row = (y * cw) as usize * 4;
+        for x in sx..ex {
+            let off = row + x as usize * 4;
+            buf[off] = bgr[0];
+            buf[off + 1] = bgr[1];
+            buf[off + 2] = bgr[2];
+            buf[off + 3] = 255;
+        }
+    }
+}
+
+fn draw_border_bgra(
+    buf: &mut [u8],
+    cw: i32,
+    ch: i32,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    bgr: [u8; 3],
+) {
+    fill_rect_bgra(buf, cw, ch, x0, y0, w, 1, bgr);
+    fill_rect_bgra(buf, cw, ch, x0, y0 + h - 1, w, 1, bgr);
+    fill_rect_bgra(buf, cw, ch, x0, y0, 1, h, bgr);
+    fill_rect_bgra(buf, cw, ch, x0 + w - 1, y0, 1, h, bgr);
+}
+
+fn blit_scaled_rgb_to_bgra(
+    src_rgb: &[u8],
+    sw: u32,
+    sh: u32,
+    dst_bgra: &mut [u8],
+    cw: i32,
+    ch: i32,
+    rect: CanvasRect,
+) {
+    if sw == 0 || sh == 0 || rect.w <= 0 || rect.h <= 0 || src_rgb.len() < (sw * sh * 3) as usize {
+        return;
+    }
+    let sw_i = sw as usize;
+    let sh_i = sh as usize;
+    let y0 = rect.y.max(0);
+    let y1 = (rect.y + rect.h).min(ch);
+    let x0 = rect.x.max(0);
+    let x1 = (rect.x + rect.w).min(cw);
+
+    // Exact 1:1 fast path
+    if rect.w == sw as i32 && rect.h == sh as i32 {
+        for dy in y0..y1 {
+            let sy = (dy - rect.y) as usize;
+            let src_row = sy * sw_i * 3;
+            let dst_row = (dy * cw) as usize * 4;
+            for dx in x0..x1 {
+                let sx = (dx - rect.x) as usize;
+                let si = src_row + sx * 3;
+                let di = dst_row + dx as usize * 4;
+                dst_bgra[di] = src_rgb[si + 2];
+                dst_bgra[di + 1] = src_rgb[si + 1];
+                dst_bgra[di + 2] = src_rgb[si];
+                dst_bgra[di + 3] = 255;
+            }
+        }
+        return;
+    }
+
+    // Crisp bilinear resampling so thin UI text stems (Ё, Т, ₽) stay readable when scaled.
+    let sx_ratio = sw as f32 / rect.w as f32;
+    let sy_ratio = sh as f32 / rect.h as f32;
+    let max_x = (sw_i - 1) as f32;
+    let max_y = (sh_i - 1) as f32;
+    for dy in y0..y1 {
+        let fy = (((dy - rect.y) as f32 + 0.5) * sy_ratio - 0.5).clamp(0.0, max_y);
+        let y_a = fy.floor() as usize;
+        let y_b = (y_a + 1).min(sh_i - 1);
+        let wy = fy - y_a as f32;
+        let iwy = 1.0 - wy;
+        let row_a = y_a * sw_i * 3;
+        let row_b = y_b * sw_i * 3;
+        let dst_row = (dy * cw) as usize * 4;
+
+        for dx in x0..x1 {
+            let fx = (((dx - rect.x) as f32 + 0.5) * sx_ratio - 0.5).clamp(0.0, max_x);
+            let x_a = fx.floor() as usize;
+            let x_b = (x_a + 1).min(sw_i - 1);
+            let wx = fx - x_a as f32;
+            let iwx = 1.0 - wx;
+
+            let i00 = row_a + x_a * 3;
+            let i10 = row_a + x_b * 3;
+            let i01 = row_b + x_a * 3;
+            let i11 = row_b + x_b * 3;
+
+            let w00 = iwx * iwy;
+            let w10 = wx * iwy;
+            let w01 = iwx * wy;
+            let w11 = wx * wy;
+
+            let r = src_rgb[i00] as f32 * w00
+                + src_rgb[i10] as f32 * w10
+                + src_rgb[i01] as f32 * w01
+                + src_rgb[i11] as f32 * w11;
+            let g = src_rgb[i00 + 1] as f32 * w00
+                + src_rgb[i10 + 1] as f32 * w10
+                + src_rgb[i01 + 1] as f32 * w01
+                + src_rgb[i11 + 1] as f32 * w11;
+            let b = src_rgb[i00 + 2] as f32 * w00
+                + src_rgb[i10 + 2] as f32 * w10
+                + src_rgb[i01 + 2] as f32 * w01
+                + src_rgb[i11 + 2] as f32 * w11;
+
+            let di = dst_row + dx as usize * 4;
+            dst_bgra[di] = b.round().clamp(0.0, 255.0) as u8;
+            dst_bgra[di + 1] = g.round().clamp(0.0, 255.0) as u8;
+            dst_bgra[di + 2] = r.round().clamp(0.0, 255.0) as u8;
+            dst_bgra[di + 3] = 255;
+        }
+    }
+}
+
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+struct ViewerState {
+    backend: Box<dyn ViewerBackend>,
+    frame: Option<ViewerFrame>,
+    canvas_rect: CanvasRect,
+    buttons: Vec<ToolbarButton>,
+    hover_btn: Option<BtnId>,
+    paused: bool,
+    fps_ema: f64,
+    last_frame_at: Option<Instant>,
+    last_move_sent: Instant,
+    pending_high_surrogate: Option<u16>,
+    flash_msg: Option<(String, Instant)>,
+    last_error: Option<String>,
+    ui_font: isize,
+}
+
+impl ViewerState {
+    fn new(backend: Box<dyn ViewerBackend>) -> Self {
+        let ui_font = unsafe {
+            let face = wide_nul("Segoe UI");
+            CreateFontW(
+                -13,
+                0,
+                0,
+                0,
+                FW_MEDIUM.0 as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                PCWSTR(face.as_ptr()),
+            )
+            .0 as isize
+        };
+        Self {
+            backend,
+            frame: None,
+            canvas_rect: CanvasRect {
+                x: 0,
+                y: TOOLBAR_H,
+                w: 1,
+                h: 1,
+            },
+            buttons: Vec::new(),
+            hover_btn: None,
+            paused: false,
+            fps_ema: 0.0,
+            last_frame_at: None,
+            last_move_sent: Instant::now() - Duration::from_secs(1),
+            pending_high_surrogate: None,
+            flash_msg: None,
+            last_error: None,
+            ui_font,
+        }
+    }
+
+    fn status_line(&self) -> String {
+        if let Some((ref msg, until)) = self.flash_msg {
+            if Instant::now() < until {
+                return msg.clone();
+            }
+        }
+        if let Some(ref err) = self.last_error {
+            return format!("Panefly [{}] · ошибка: {err}", self.backend.source_label());
+        }
+        if let Some(ref f) = self.frame {
+            let state_tag = if self.paused { "ПАУЗА" } else { "LIVE" };
+            format!(
+                "Panefly · {} [{} · {}] · {}×{} · {} окн. · {:.0} fps · {:.0} мс · ({},{})",
+                f.desktop_name,
+                self.backend.source_label(),
+                state_tag,
+                f.width,
+                f.height,
+                f.window_count,
+                self.fps_ema,
+                f.capture_ms,
+                f.cursor_x,
+                f.cursor_y
+            )
+        } else {
+            format!("Panefly [{}] · ожидание кадра...", self.backend.source_label())
+        }
+    }
+
+    fn refresh(&mut self) {
+        let now = Instant::now();
+        match self.backend.fetch_frame() {
+            Ok(f) => {
+                if let Some(prev) = self.last_frame_at {
+                    let dt = now.duration_since(prev).as_secs_f64();
+                    if dt > 0.001 {
+                        let inst = 1.0 / dt;
+                        self.fps_ema = if self.fps_ema == 0.0 {
+                            inst
+                        } else {
+                            self.fps_ema * 0.75 + inst * 0.25
+                        };
+                    }
+                }
+                self.last_frame_at = Some(now);
+                self.last_error = None;
+                self.frame = Some(f);
+            }
+            Err(e) => {
+                self.last_error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn save_snapshot(&mut self) {
+        let Some(ref f) = self.frame else {
+            self.flash_msg = Some(("Нет кадра для сохранения".to_string(), Instant::now() + Duration::from_secs(2)));
+            return;
+        };
+        let dir = app_data_dir().join("shots");
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("sandbox-{ts}.png"));
+        match ImageBuffer::<Rgb<u8>, Vec<u8>>::from_raw(f.width, f.height, f.rgb.clone())
+            .ok_or_else(|| anyhow!("invalid frame"))
+            .and_then(|img| {
+                img.save(&path)?;
+                Ok(path.clone())
+            }) {
+            Ok(p) => {
+                self.flash_msg = Some((
+                    format!("Сохранено: {}", p.display()),
+                    Instant::now() + Duration::from_secs(3),
+                ));
+            }
+            Err(e) => {
+                self.flash_msg = Some((
+                    format!("Ошибка снимка: {e}"),
+                    Instant::now() + Duration::from_secs(3),
+                ));
+            }
+        }
+    }
+
+    /// Render the complete viewer frame (toolbar, buttons, text, letterboxed sandbox canvas)
+    /// into a fresh top-down 32-bit BGRA DIB and blit it to `hdc_target`.
+    /// Returns the raw BGRA bytes when `return_bgra` is true (used by headless smoke check).
+    fn render(&mut self, hdc_target: windows::Win32::Graphics::Gdi::HDC, cw: i32, ch: i32, return_bgra: bool) -> Option<Vec<u8>> {
+        let cw = cw.max(1);
+        let ch = ch.max(1);
+        let buttons = layout_toolbar_buttons(cw, self.paused);
+        self.buttons = buttons.clone();
+        let canvas_rect = if let Some(ref f) = self.frame {
+            compute_canvas_rect(cw, ch, f.width, f.height)
+        } else {
+            CanvasRect {
+                x: 0,
+                y: TOOLBAR_H,
+                w: cw,
+                h: (ch - TOOLBAR_H).max(1),
+            }
+        };
+        self.canvas_rect = canvas_rect;
+
+        unsafe {
+            let hdc_mem = CreateCompatibleDC(hdc_target);
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = cw;
+            bi.bmiHeader.biHeight = -ch;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB.0;
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let Ok(hbm) = CreateDIBSection(hdc_mem, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(hdc_mem);
+                return None;
+            };
+            let old_bm = SelectObject(hdc_mem, hbm);
+
+            if !bits.is_null() {
+                let buf = std::slice::from_raw_parts_mut(bits as *mut u8, (cw * ch * 4) as usize);
+                // Dark letterbox backdrop (#0D1117 in BGR)
+                fill_rect_bgra(buf, cw, ch, 0, 0, cw, ch, [0x17, 0x11, 0x0D]);
+                // Toolbar surface (#161B22 in BGR) + subtle bottom hairline (#30363D)
+                fill_rect_bgra(buf, cw, ch, 0, 0, cw, TOOLBAR_H, [0x22, 0x1B, 0x16]);
+                fill_rect_bgra(buf, cw, ch, 0, TOOLBAR_H - 1, cw, 1, [0x3D, 0x36, 0x30]);
+
+                // Status dot (green when live, amber when paused, red on error)
+                let dot_bgr = if self.last_error.is_some() {
+                    [0x47, 0x47, 0xE5]
+                } else if self.paused {
+                    [0x33, 0xB3, 0xF5]
+                } else {
+                    [0x59, 0xC7, 0x3F]
+                };
+                fill_rect_bgra(buf, cw, ch, 12, (TOOLBAR_H - 8) / 2, 8, 8, dot_bgr);
+
+                // Sandbox canvas
+                if let Some(ref f) = self.frame {
+                    blit_scaled_rgb_to_bgra(&f.rgb, f.width, f.height, buf, cw, ch, canvas_rect);
+                    draw_border_bgra(
+                        buf,
+                        cw,
+                        ch,
+                        canvas_rect.x - 1,
+                        canvas_rect.y - 1,
+                        canvas_rect.w + 2,
+                        canvas_rect.h + 2,
+                        [0x3D, 0x36, 0x30],
+                    );
+                }
+
+                // Toolbar buttons
+                for b in &buttons {
+                    let hovered = self.hover_btn == Some(b.id);
+                    let active_pause = b.id == BtnId::Pause && self.paused;
+                    let fill = if active_pause {
+                        [0x80, 0x54, 0x1F]
+                    } else if hovered {
+                        [0x40, 0x36, 0x2E]
+                    } else {
+                        [0x2E, 0x26, 0x21]
+                    };
+                    let border = if hovered || active_pause {
+                        [0xFF, 0xA0, 0x2E]
+                    } else {
+                        [0x4A, 0x40, 0x38]
+                    };
+                    fill_rect_bgra(buf, cw, ch, b.x, b.y, b.w, b.h, fill);
+                    draw_border_bgra(buf, cw, ch, b.x, b.y, b.w, b.h, border);
+                }
+            }
+
+            // Crisp GDI text pass
+            let old_font = if self.ui_font != 0 {
+                SelectObject(
+                    hdc_mem,
+                    windows::Win32::Graphics::Gdi::HGDIOBJ(self.ui_font as *mut c_void),
+                )
+            } else {
+                Default::default()
+            };
+            SetBkMode(hdc_mem, TRANSPARENT);
+            SetTextColor(hdc_mem, COLORREF(0x00F0EAE6)); // soft off-white
+
+            let text_right = buttons
+                .iter()
+                .map(|b| b.x)
+                .min()
+                .unwrap_or(cw - 12)
+                - 12;
+            let mut status_rc = RECT {
+                left: 28,
+                top: 0,
+                right: text_right.max(40),
+                bottom: TOOLBAR_H,
+            };
+            let mut status_u16: Vec<u16> = self.status_line().encode_utf16().collect();
+            DrawTextW(
+                hdc_mem,
+                &mut status_u16,
+                &mut status_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+
+            for b in &buttons {
+                let mut brc = RECT {
+                    left: b.x,
+                    top: b.y,
+                    right: b.x + b.w,
+                    bottom: b.y + b.h,
+                };
+                let mut label_u16: Vec<u16> = b.label.encode_utf16().collect();
+                DrawTextW(
+                    hdc_mem,
+                    &mut label_u16,
+                    &mut brc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+
+            if self.ui_font != 0 {
+                SelectObject(hdc_mem, old_font);
+            }
+
+            let out_bgra = if return_bgra && !bits.is_null() {
+                Some(std::slice::from_raw_parts(bits as *const u8, (cw * ch * 4) as usize).to_vec())
+            } else {
+                None
+            };
+
+            let _ = BitBlt(hdc_target, 0, 0, cw, ch, hdc_mem, 0, 0, SRCCOPY);
+            SelectObject(hdc_mem, old_bm);
+            let _ = DeleteObject(hbm);
+            let _ = DeleteDC(hdc_mem);
+            out_bgra
+        }
+    }
+}
+
+impl Drop for ViewerState {
+    fn drop(&mut self) {
+        if self.ui_font != 0 {
+            unsafe {
+                let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(
+                    self.ui_font as *mut c_void,
+                ));
+            }
+        }
+    }
+}
+
+fn low_i16(lp: LPARAM) -> i32 {
+    (lp.0 as u32 & 0xFFFF) as i16 as i32
+}
+
+fn high_i16(lp: LPARAM) -> i32 {
+    ((lp.0 as u32 >> 16) & 0xFFFF) as i16 as i32
+}
+
+fn map_vk_to_hotkey(vk: u16, ctrl: bool) -> Option<&'static str> {
+    if ctrl {
+        if vk > 0xFF {
+            return None;
+        }
+        return match vk as u8 {
+            b'A' => Some("ctrl+a"),
+            b'C' => Some("ctrl+c"),
+            b'X' => Some("ctrl+x"),
+            b'V' => Some("ctrl+v"),
+            b'Z' => Some("ctrl+z"),
+            b'Y' => Some("ctrl+y"),
+            b'S' => Some("ctrl+s"),
+            _ => None,
+        };
+    }
+    match vk {
+        x if x == VK_RETURN.0 => Some("enter"),
+        x if x == VK_BACK.0 => Some("backspace"),
+        x if x == VK_TAB.0 => Some("tab"),
+        x if x == VK_DELETE.0 => Some("delete"),
+        x if x == VK_ESCAPE.0 => Some("esc"),
+        x if x == VK_HOME.0 => Some("home"),
+        x if x == VK_END.0 => Some("end"),
+        x if x == VK_PRIOR.0 => Some("pgup"),
+        x if x == VK_NEXT.0 => Some("pgdn"),
+        x if x == VK_LEFT.0 => Some("left"),
+        x if x == VK_RIGHT.0 => Some("right"),
+        x if x == VK_UP.0 => Some("up"),
+        x if x == VK_DOWN.0 => Some("down"),
+        x if x == VK_F1.0 => Some("f1"),
+        x if x == VK_F2.0 => Some("f2"),
+        x if x == VK_F3.0 => Some("f3"),
+        x if x == VK_F4.0 => Some("f4"),
+        x if x == VK_F5.0 => Some("f5"),
+        x if x == VK_F6.0 => Some("f6"),
+        x if x == VK_F7.0 => Some("f7"),
+        x if x == VK_F8.0 => Some("f8"),
+        x if x == VK_F9.0 => Some("f9"),
+        x if x == VK_F10.0 => Some("f10"),
+        x if x == VK_F11.0 => Some("f11"),
+        x if x == VK_F12.0 => Some("f12"),
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let state = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_REFRESH_ID && !state.paused {
+                state.refresh();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let _ = state.render(hdc, rc.right - rc.left, rc.bottom - rc.top, false);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let px = low_i16(lparam);
+            let py = high_i16(lparam);
+            let new_hover = state
+                .buttons
+                .iter()
+                .find(|b| b.contains(px, py))
+                .map(|b| b.id);
+            if new_hover != state.hover_btn {
+                state.hover_btn = new_hover;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            if !state.paused && state.last_move_sent.elapsed() >= Duration::from_millis(35) {
+                if let Some(ref f) = state.frame {
+                    if let Some((sx, sy)) =
+                        client_to_sandbox(px, py, state.canvas_rect, f.width, f.height)
+                    {
+                        state.last_move_sent = Instant::now();
+                        let _ = state.backend.move_cursor(sx, sy);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let px = low_i16(lparam);
+            let py = high_i16(lparam);
+            if msg == WM_LBUTTONDOWN {
+                if let Some(btn) = state.buttons.iter().find(|b| b.contains(px, py)).cloned() {
+                    match btn.id {
+                        BtnId::Pause => {
+                            state.paused = !state.paused;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        BtnId::Refresh => {
+                            state.refresh();
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        BtnId::Snapshot => {
+                            state.save_snapshot();
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
+            let (btn_name, clicks) = match msg {
+                WM_LBUTTONDBLCLK => ("left", 2),
+                WM_RBUTTONDOWN => ("right", 1),
+                WM_MBUTTONDOWN => ("middle", 1),
+                _ => ("left", 1),
+            };
+            if let Some(ref f) = state.frame {
+                if let Some((sx, sy)) =
+                    client_to_sandbox(px, py, state.canvas_rect, f.width, f.height)
+                {
+                    if let Err(e) = state.backend.click_xy(sx, sy, btn_name, clicks) {
+                        state.last_error = Some(e.to_string());
+                    } else {
+                        state.refresh();
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let mut pt = POINT {
+                x: low_i16(lparam),
+                y: high_i16(lparam),
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
+            let lines = ((delta as f64 / 120.0) * 3.0).round() as i32;
+            if lines != 0 {
+                if let Some(ref f) = state.frame {
+                    let (sx, sy) =
+                        client_to_sandbox(pt.x, pt.y, state.canvas_rect, f.width, f.height)
+                            .unwrap_or((f.cursor_x, f.cursor_y));
+                    let _ = state.backend.scroll(lines, sx, sy);
+                    state.refresh();
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let code = wparam.0 as u16;
+            if (0xD800..=0xDBFF).contains(&code) {
+                state.pending_high_surrogate = Some(code);
+                return LRESULT(0);
+            }
+            let text_opt = if (0xDC00..=0xDFFF).contains(&code) {
+                state
+                    .pending_high_surrogate
+                    .take()
+                    .and_then(|hi| String::from_utf16(&[hi, code]).ok())
+            } else {
+                state.pending_high_surrogate = None;
+                if code >= 0x20 && code != 0x7F {
+                    char::from_u32(code as u32).map(|c| c.to_string())
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = text_opt {
+                if let Err(e) = state.backend.type_text(&s) {
+                    state.last_error = Some(e.to_string());
+                } else {
+                    state.refresh();
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+            if let Some(combo) = map_vk_to_hotkey(wparam.0 as u16, ctrl) {
+                if let Err(e) = state.backend.hotkey(combo) {
+                    state.last_error = Some(e.to_string());
+                } else {
+                    state.refresh();
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn create_viewer_window(title: &str, client_w: i32, client_h: i32) -> Result<HWND> {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class_name = wide_nul("PaneflySandboxViewer");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: client_w,
+            bottom: client_h,
+        };
+        let _ = AdjustWindowRect(&mut wr, WS_OVERLAPPEDWINDOW, false);
+        let title_w = wide_nul(title);
+        let hwnd = CreateWindowExW(
+            WS_EX_APPWINDOW,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            wr.right - wr.left,
+            wr.bottom - wr.top,
+            None,
+            None,
+            hinst,
+            None,
+        )?;
+        if hwnd.is_invalid() {
+            return Err(anyhow!("CreateWindowExW for sandbox viewer failed"));
+        }
+        Ok(hwnd)
+    }
+}
+
+pub fn run_viewer(
+    standalone: bool,
+    desktop_name: &str,
+    width: u32,
+    height: u32,
+    launch_exe: Option<&str>,
+) -> Result<()> {
+    let backend: Box<dyn ViewerBackend> = if !standalone {
+        if let Ok(mut db) = DaemonBackend::connect() {
+            if db.has_active_sandbox() {
+                Box::new(db)
+            } else {
+                let sb = Sandbox::start(desktop_name, width, height)?;
+                if let Some(exe) = launch_exe {
+                    let _ = sb.launch(exe.to_string(), vec![], None, 3000);
+                }
+                Box::new(LocalBackend::new(sb))
+            }
+        } else {
+            let sb = Sandbox::start(desktop_name, width, height)?;
+            if let Some(exe) = launch_exe {
+                let _ = sb.launch(exe.to_string(), vec![], None, 3000);
+            }
+            Box::new(LocalBackend::new(sb))
+        }
+    } else {
+        let sb = Sandbox::start(desktop_name, width, height)?;
+        if let Some(exe) = launch_exe {
+            let _ = sb.launch(exe.to_string(), vec![], None, 3000);
+        }
+        Box::new(LocalBackend::new(sb))
+    };
+
+    let init_w = width.min(1120) as i32;
+    let init_h = (((init_w as f64) * (height as f64 / width.max(1) as f64)).round() as i32
+        + TOOLBAR_H)
+        .min(780);
+    let title = format!("Panefly — экран агента [{}]", backend.source_label());
+    let hwnd = create_viewer_window(&title, init_w, init_h)?;
+
+    let mut state = Box::new(ViewerState::new(backend));
+    state.refresh();
+    let state_ptr = &mut *state as *mut ViewerState;
+
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetTimer(hwnd, TIMER_REFRESH_ID, REFRESH_MS, None);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    }
+
+    drop(state);
+    Ok(())
+}
+
+/// Headless smoke verification: creates the viewer window WITHOUT calling `ShowWindow`,
+/// attaches a live isolated sandbox (Notepad + Guide ring), renders the exact composite
+/// viewer surface (toolbar + text + buttons + letterboxed canvas) to a PNG file, checks
+/// coordinate mapping, and cleans everything up without disturbing the user's screen.
+pub fn smoke_test_viewer(out_path: &str) -> Result<serde_json::Value> {
+    let sb = Sandbox::start("PaneflyViewerSmoke", 1280, 800)?;
+    let np = sb.launch(
+        "C:\\Windows\\system32\\notepad.exe".to_string(),
+        vec![],
+        None,
+        3000,
+    )?;
+    if let Some(h) = np.hwnd {
+        let _ = sb.set_window_bounds(h, 48, 48, 760, 480);
+        std::thread::sleep(Duration::from_millis(180));
+        let _ = sb.type_text("Окно просмотра работает! Ёжик «Тест» — 100 ₽", Some(h));
+        let _ = sb.guide_circle(420, 260, 46);
+    }
+
+    let cw = 1024i32;
+    let ch = 682i32;
+    let hwnd = create_viewer_window("Panefly Smoke", cw, ch)?;
+    let mut state = ViewerState::new(Box::new(LocalBackend::new(sb)));
+    state.refresh();
+    state.hover_btn = Some(BtnId::Pause);
+
+    let bgra = unsafe {
+        let hdc = windows::Win32::Graphics::Gdi::GetDC(hwnd);
+        let res = state.render(hdc, cw, ch, true);
+        windows::Win32::Graphics::Gdi::ReleaseDC(hwnd, hdc);
+        let _ = DestroyWindow(hwnd);
+        res.ok_or_else(|| anyhow!("failed to render viewer DIB"))?
+    };
+
+    let mut rgb = vec![0u8; (cw * ch * 3) as usize];
+    for i in 0..(cw * ch) as usize {
+        rgb[i * 3] = bgra[i * 4 + 2];
+        rgb[i * 3 + 1] = bgra[i * 4 + 1];
+        rgb[i * 3 + 2] = bgra[i * 4];
+    }
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(cw as u32, ch as u32, rgb).ok_or_else(|| anyhow!("bad image"))?;
+    let path = PathBuf::from(out_path);
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    img.save(&path)?;
+
+    let mapped_center = client_to_sandbox(
+        state.canvas_rect.x + state.canvas_rect.w / 2,
+        state.canvas_rect.y + state.canvas_rect.h / 2,
+        state.canvas_rect,
+        1280,
+        800,
+    );
+    let mapped_toolbar = client_to_sandbox(100, 12, state.canvas_rect, 1280, 800);
+    let rect = state.canvas_rect;
+    let frame_ok = state.frame.is_some();
+    drop(state);
+
+    Ok(json!({
+        "ok": true,
+        "shown_on_screen": false,
+        "out": out_path,
+        "viewer_size": [cw, ch],
+        "canvas_rect": [rect.x, rect.y, rect.w, rect.h],
+        "frame_captured": frame_ok,
+        "mapped_center": mapped_center,
+        "mapped_toolbar": mapped_toolbar,
+        "expected_toolbar": null
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_canvas_letterbox_and_mapping() {
+        let r = compute_canvas_rect(1024, 682, 1280, 800);
+        // 682 - 42 = 640 => exact 16:10 fit (1024x640) at (0, 42)
+        assert_eq!(r.x, 0);
+        assert_eq!(r.y, TOOLBAR_H);
+        assert_eq!(r.w, 1024);
+        assert_eq!(r.h, 640);
+        assert_eq!(client_to_sandbox(0, TOOLBAR_H, r, 1280, 800), Some((0, 0)));
+        assert_eq!(
+            client_to_sandbox(512, TOOLBAR_H + 320, r, 1280, 800),
+            Some((640, 400))
+        );
+        assert_eq!(client_to_sandbox(512, 10, r, 1280, 800), None);
+    }
+
+    #[test]
+    fn test_toolbar_buttons_layout() {
+        let btns = layout_toolbar_buttons(1024, false);
+        assert_eq!(btns.len(), 3);
+        assert!(btns.iter().all(|b| b.x >= 0 && b.x + b.w <= 1024));
+        assert_eq!(btns[2].label, "Пауза");
+        let paused = layout_toolbar_buttons(1024, true);
+        assert_eq!(paused[2].label, "Пуск");
+    }
+
+    #[test]
+    fn test_vk_mapping() {
+        assert_eq!(map_vk_to_hotkey(b'C' as u16, true), Some("ctrl+c"));
+        assert_eq!(map_vk_to_hotkey(b'V' as u16, true), Some("ctrl+v"));
+        assert_eq!(map_vk_to_hotkey(VK_BACK.0, false), Some("backspace"));
+        assert_eq!(map_vk_to_hotkey(VK_RETURN.0, false), Some("enter"));
+        assert_eq!(map_vk_to_hotkey(b'A' as u16, false), None);
+    }
+}

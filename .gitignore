@@ -1,0 +1,8 @@
+/target/
+*.exe
+*.exe.old
+*.pdb
+/memory/
+.env
+.env.*
+*.log
