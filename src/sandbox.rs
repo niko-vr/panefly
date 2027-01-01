@@ -8,11 +8,12 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
     ScreenToClient, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
@@ -23,8 +24,8 @@ use windows::Win32::System::StationsAndDesktops::{
     DESKTOP_CONTROL_FLAGS, HDESK,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetCurrentThreadId, OpenProcess, TerminateProcess, PROCESS_INFORMATION,
-    PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    CreateProcessW, GetCurrentThreadId, OpenProcess, ResumeThread, TerminateProcess,
+    CREATE_SUSPENDED, PROCESS_INFORMATION, PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
@@ -40,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::{fast_frame_hash, CaptureMeta, RawFrame};
 use crate::input::parse_vk;
+use crate::job::{desktop_job_name, Job};
 use crate::safety::is_sensitive_window;
 use crate::uia::{
     invoke_element_by_id, invoke_element_by_name, list_elements_for_hwnd, set_element_value,
@@ -83,6 +85,7 @@ pub struct SandboxStatus {
     pub focused_child: Option<isize>,
     pub launched_pids: Vec<u32>,
     pub window_count: usize,
+    pub process_count: usize,
     pub internal_clipboard_len: usize,
 }
 
@@ -92,6 +95,8 @@ pub struct SandboxLaunchResult {
     pub desktop_path: String,
     pub hwnd: Option<isize>,
     pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 enum Req {
@@ -383,7 +388,7 @@ impl Sandbox {
         let terminated = if let Some(tx) = self.tx.take() {
             let (rtx, rrx) = mpsc::channel();
             if tx.send(Req::Stop(rtx)).is_ok() {
-                rrx.recv_timeout(Duration::from_secs(5))
+                rrx.recv_timeout(Duration::from_secs(12))
                     .ok()
                     .and_then(|r| r.ok())
                     .unwrap_or_default()
@@ -405,7 +410,7 @@ impl Drop for Sandbox {
         if let Some(tx) = self.tx.take() {
             let (rtx, rrx) = mpsc::channel();
             let _ = tx.send(Req::Stop(rtx));
-            let _ = rrx.recv_timeout(Duration::from_secs(3));
+            let _ = rrx.recv_timeout(Duration::from_secs(12));
         }
         if let Some(w) = self.worker.take() {
             let _ = w.join();
@@ -426,6 +431,9 @@ struct WorkerState {
     focused_child: Option<isize>,
     launched_pids: Vec<u32>,
     clipboard_local: String,
+    job: Job,
+    profile_root: PathBuf,
+    owns_profiles: bool,
 }
 
 fn wide_nul(s: &str) -> Vec<u16> {
@@ -783,32 +791,6 @@ fn send_edit_replace_sel(target: HWND, text: &str) {
     }
 }
 
-fn cmd_line_quote(arg: &str) -> String {
-    if arg.is_empty() || arg.contains([' ', '\t', '"']) {
-        let mut out = String::with_capacity(arg.len() + 2);
-        out.push('"');
-        let mut backslashes = 0usize;
-        for ch in arg.chars() {
-            if ch == '\\' {
-                backslashes += 1;
-            } else if ch == '"' {
-                out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
-                out.push('"');
-                backslashes = 0;
-            } else {
-                out.extend(std::iter::repeat('\\').take(backslashes));
-                backslashes = 0;
-                out.push(ch);
-            }
-        }
-        out.extend(std::iter::repeat('\\').take(backslashes * 2));
-        out.push('"');
-        out
-    } else {
-        arg.to_string()
-    }
-}
-
 fn draw_cursor_bgra(canvas: &mut [u8], cw: i32, ch: i32, cx: i32, cy: i32) {
     // Crisp cyan-blue agent pointer arrow with white outline (14x20 px).
     const ARROW: [&str; 18] = [
@@ -1116,6 +1098,24 @@ fn sandbox_worker(
         }
     };
 
+    let profile_root = crate::guard::temp_profile_root(&name);
+    let (job, owns_profiles) = match Job::create(&desktop_job_name(&name)) {
+        Ok((job, owner)) => {
+            if owner {
+                // Left behind by a previous owner that was killed.
+                let _ = std::fs::remove_dir_all(&profile_root);
+            }
+            (job, owner)
+        }
+        Err(e) => {
+            unsafe {
+                let _ = CloseDesktop(hdesk);
+            }
+            let _ = init_tx.send(Err(anyhow!("job object for '{name}' failed: {e}")));
+            return;
+        }
+    };
+
     if let Err(e) = unsafe { SetThreadDesktop(hdesk) } {
         unsafe {
             let _ = CloseDesktop(hdesk);
@@ -1139,6 +1139,9 @@ fn sandbox_worker(
         focused_child: None,
         launched_pids: Vec::new(),
         clipboard_local: String::new(),
+        job,
+        profile_root,
+        owns_profiles,
     };
 
     while let Ok(req) = rx.recv() {
@@ -1156,6 +1159,7 @@ fn sandbox_worker(
                     focused_child: state.focused_child,
                     launched_pids: state.launched_pids.clone(),
                     window_count: wins.len(),
+                    process_count: state.job.pids().len(),
                     internal_clipboard_len: state.clipboard_local.chars().count(),
                 }));
             }
@@ -1169,111 +1173,13 @@ fn sandbox_worker(
                 wait_window_ms,
                 reply,
             } => {
-                let desktop_path = format!("WinSta0\\{}", state.name);
-                let mut cmd = cmd_line_quote(&exe);
-                for a in &args {
-                    cmd.push(' ');
-                    cmd.push_str(&cmd_line_quote(a));
-                }
-                let mut cmd_w = wide_nul(&cmd);
-                let mut desktop_w = wide_nul(&desktop_path);
-                let cwd_w = cwd.as_deref().map(wide_nul);
-
-                let si = STARTUPINFOW {
-                    cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-                    lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
-                    dwFlags: STARTF_USESHOWWINDOW,
-                    wShowWindow: SW_SHOWNORMAL.0 as u16,
-                    ..Default::default()
-                };
-                let before_hwnds: std::collections::HashSet<isize> =
-                    enum_sandbox_windows(state.hdesk, state.focused_hwnd)
-                        .into_iter()
-                        .map(|w| w.hwnd)
-                        .collect();
-                let mut pi = PROCESS_INFORMATION::default();
-                let res = unsafe {
-                    CreateProcessW(
-                        PCWSTR::null(),
-                        PWSTR(cmd_w.as_mut_ptr()),
-                        None,
-                        None,
-                        false,
-                        Default::default(),
-                        None,
-                        cwd_w
-                            .as_ref()
-                            .map(|v| PCWSTR(v.as_ptr()))
-                            .unwrap_or(PCWSTR::null()),
-                        &si,
-                        &mut pi,
-                    )
-                };
-                match res {
-                    Ok(()) => {
-                        let pid = pi.dwProcessId;
-                        unsafe {
-                            let _ = windows::Win32::Foundation::CloseHandle(pi.hProcess);
-                            let _ = windows::Win32::Foundation::CloseHandle(pi.hThread);
-                        }
-                        if !state.launched_pids.contains(&pid) {
-                            state.launched_pids.push(pid);
-                        }
-
-                        let mut found_win = None;
-                        let deadline = Instant::now() + Duration::from_millis(wait_window_ms);
-                        while Instant::now() < deadline {
-                            let wins = enum_sandbox_windows(state.hdesk, state.focused_hwnd);
-                            // Match direct PID first, or a newly spawned child process window (e.g. calc.exe -> win32calc.exe).
-                            let picked = wins
-                                .iter()
-                                .find(|w| w.pid == pid)
-                                .or_else(|| wins.iter().find(|w| !before_hwnds.contains(&w.hwnd)))
-                                .cloned();
-                            if let Some(w) = picked {
-                                if !state.launched_pids.contains(&w.pid) {
-                                    state.launched_pids.push(w.pid);
-                                }
-                                // Place window cleanly inside the sandbox canvas if it spawned out-of-bounds.
-                                if w.left < 0
-                                    || w.top < 0
-                                    || w.left >= state.width as i32 - 80
-                                    || w.top >= state.height as i32 - 80
-                                {
-                                    let _ = unsafe {
-                                        SetWindowPos(
-                                            HWND(w.hwnd as *mut _),
-                                            HWND_TOP,
-                                            40,
-                                            40,
-                                            0,
-                                            0,
-                                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                                        )
-                                    };
-                                }
-                                state.focused_hwnd = Some(w.hwnd);
-                                state.focused_child = find_editable_child(HWND(w.hwnd as *mut _))
-                                    .map(|c| c.0 as isize);
-                                found_win = Some(w);
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-
-                        let _ = reply.send(Ok(SandboxLaunchResult {
-                            pid: found_win.as_ref().map(|w| w.pid).unwrap_or(pid),
-                            desktop_path,
-                            hwnd: found_win.as_ref().map(|w| w.hwnd),
-                            title: found_win.map(|w| w.title),
-                        }));
-                    }
-                    Err(e) => {
-                        let _ = reply.send(Err(anyhow!(
-                            "CreateProcessW('{exe}') on sandbox failed: {e}"
-                        )));
-                    }
-                }
+                let _ = reply.send(launch_process(
+                    &mut state,
+                    &exe,
+                    &args,
+                    cwd.as_deref(),
+                    wait_window_ms,
+                ));
             }
             Req::Capture(reply) => {
                 let _ = reply.send(capture_canvas(&state));
@@ -1653,14 +1559,13 @@ fn sandbox_worker(
                         state.launched_pids.push(w.pid);
                     }
                 }
-                let terminated = terminate_pids(&mut state.launched_pids);
-                let _ = reply.send(Ok(terminated));
+                let _ = reply.send(Ok(shut_down_processes(&mut state)));
                 break;
             }
         }
     }
 
-    let _ = terminate_pids(&mut state.launched_pids);
+    let _ = shut_down_processes(&mut state);
     std::thread::sleep(Duration::from_millis(120));
     unsafe {
         if !state.orig_hdesk.is_invalid() {
@@ -1668,7 +1573,152 @@ fn sandbox_worker(
         }
         let _ = CloseDesktop(state.hdesk);
     }
-    let _ = HANDLE::default();
+}
+
+fn launch_process(
+    state: &mut WorkerState,
+    exe: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    wait_window_ms: u64,
+) -> Result<SandboxLaunchResult> {
+    let prepared = crate::guard::prepare(exe, args, cwd, &state.profile_root, true)?;
+    let desktop_path = format!("WinSta0\\{}", state.name);
+    let mut cmd_w = wide_nul(&prepared.command_line);
+    let mut desktop_w = wide_nul(&desktop_path);
+    let cwd_w = cwd.map(wide_nul);
+
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: SW_SHOWNORMAL.0 as u16,
+        ..Default::default()
+    };
+    let before_hwnds: std::collections::HashSet<isize> =
+        enum_sandbox_windows(state.hdesk, state.focused_hwnd)
+            .into_iter()
+            .map(|w| w.hwnd)
+            .collect();
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(
+            PCWSTR::null(),
+            PWSTR(cmd_w.as_mut_ptr()),
+            None,
+            None,
+            false,
+            // Suspended until it is in the job, so that no child can start outside of it.
+            CREATE_SUSPENDED,
+            None,
+            cwd_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            &si,
+            &mut pi,
+        )
+    }
+    .map_err(|e| anyhow!("CreateProcessW('{exe}') on sandbox failed: {e}"))?;
+
+    let assigned = state.job.assign(pi.hProcess);
+    unsafe {
+        if assigned.is_ok() {
+            ResumeThread(pi.hThread);
+        } else {
+            let _ = TerminateProcess(pi.hProcess, 1);
+        }
+        let _ = CloseHandle(pi.hProcess);
+        let _ = CloseHandle(pi.hThread);
+    }
+    assigned?;
+
+    let pid = pi.dwProcessId;
+    if !state.launched_pids.contains(&pid) {
+        state.launched_pids.push(pid);
+    }
+
+    let mut found_win = None;
+    let deadline = Instant::now() + Duration::from_millis(wait_window_ms.min(10_000));
+    while Instant::now() < deadline {
+        let wins = enum_sandbox_windows(state.hdesk, state.focused_hwnd);
+        // Match direct PID first, or a newly spawned child process window (e.g. calc.exe -> win32calc.exe).
+        let picked = wins
+            .iter()
+            .find(|w| w.pid == pid)
+            .or_else(|| wins.iter().find(|w| !before_hwnds.contains(&w.hwnd)))
+            .cloned();
+        if let Some(w) = picked {
+            if !state.launched_pids.contains(&w.pid) {
+                state.launched_pids.push(w.pid);
+            }
+            // Whatever lies outside the sandbox canvas cannot be captured or watched.
+            let (canvas_w, canvas_h) = (state.width as i32, state.height as i32);
+            if w.left < 0 || w.top < 0 || w.right > canvas_w || w.bottom > canvas_h {
+                let width = w.width.min(canvas_w);
+                let height = w.height.min(canvas_h);
+                let _ = unsafe {
+                    SetWindowPos(
+                        HWND(w.hwnd as *mut _),
+                        HWND_TOP,
+                        w.left.clamp(0, canvas_w - width),
+                        w.top.clamp(0, canvas_h - height),
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                };
+            }
+            state.focused_hwnd = Some(w.hwnd);
+            state.focused_child = find_editable_child(HWND(w.hwnd as *mut _)).map(|c| c.0 as isize);
+            found_win = Some(w);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut notes = Vec::new();
+    if prepared.isolated_browser {
+        notes.push("temporary browser profile without the user's logins, removed on stop");
+    }
+    if found_win.is_none() && wait_window_ms > 0 {
+        notes.push("no window appeared on the hidden desktop: the program may still be starting, have no window, or have handed off to a copy running elsewhere");
+    }
+    let note = (!notes.is_empty()).then(|| notes.join("; "));
+    Ok(SandboxLaunchResult {
+        pid: found_win.as_ref().map(|w| w.pid).unwrap_or(pid),
+        desktop_path,
+        hwnd: found_win.as_ref().map(|w| w.hwnd),
+        title: found_win.map(|w| w.title),
+        note,
+    })
+}
+
+/// Ends the whole process tree, plus owners of windows that are on the desktop but not in the job.
+fn shut_down_processes(state: &mut WorkerState) -> Vec<u32> {
+    let self_pid = std::process::id();
+    for w in enum_sandbox_windows(state.hdesk, state.focused_hwnd) {
+        if w.pid != 0 && w.pid != self_pid && !state.launched_pids.contains(&w.pid) {
+            state.launched_pids.push(w.pid);
+        }
+    }
+    let mut terminated = state.job.terminate();
+    for pid in terminate_pids(&mut state.launched_pids) {
+        if !terminated.contains(&pid) {
+            terminated.push(pid);
+        }
+    }
+    if state.owns_profiles {
+        // Files stay locked for a moment after the browser processes are gone.
+        for _ in 0..20 {
+            if !state.profile_root.exists() || std::fs::remove_dir_all(&state.profile_root).is_ok()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    terminated
 }
 
 fn terminate_pids(pids: &mut Vec<u32>) -> Vec<u32> {
@@ -1680,7 +1730,7 @@ fn terminate_pids(pids: &mut Vec<u32>) -> Vec<u32> {
                     if TerminateProcess(h, 0).is_ok() {
                         done.push(pid);
                     }
-                    let _ = windows::Win32::Foundation::CloseHandle(h);
+                    let _ = CloseHandle(h);
                 }
             }
         }

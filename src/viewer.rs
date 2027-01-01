@@ -12,8 +12,6 @@ use base64::Engine;
 use image::{ImageBuffer, Rgb};
 use serde_json::json;
 use std::ffi::c_void;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
@@ -40,9 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
+use crate::client::Client;
 use crate::config::app_data_dir;
 use crate::i18n::Lang;
-use crate::ipc::{connect_door, door_dir, to_hex};
 use crate::sandbox::Sandbox;
 
 const TOOLBAR_H: i32 = 42;
@@ -160,38 +158,36 @@ impl ViewerBackend for LocalBackend {
 }
 
 pub struct DaemonBackend {
-    writer: TcpStream,
-    reader: BufReader<TcpStream>,
+    client: Option<Client>,
 }
 
 impl DaemonBackend {
-    pub fn connect() -> Result<Self> {
-        let dir = door_dir();
-        let (stream, key) = connect_door(&dir)?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let mut writer = stream.try_clone()?;
-        let mut reader = BufReader::new(stream);
-        writeln!(writer, "{}", json!({"key": to_hex(&key)}))?;
-        writer.flush()?;
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        let auth: serde_json::Value = serde_json::from_str(&line)?;
-        if auth.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(anyhow!("daemon auth failed: {auth}"));
+    fn new(client: Client) -> Self {
+        Self {
+            client: Some(client),
         }
-        Ok(Self { writer, reader })
+    }
+
+    /// Attaches to a running daemon that already has a desktop; starts nothing.
+    fn attach_existing() -> Option<Self> {
+        let mut backend = Self::new(Client::connect().ok()?);
+        let status = backend.rpc(json!({"t": "sandbox_status"})).ok()?;
+        let active = status.get("status")?.get("active")?.as_bool()?;
+        active.then_some(backend)
     }
 
     fn rpc(&mut self, payload: serde_json::Value) -> Result<serde_json::Value> {
-        writeln!(self.writer, "{payload}")?;
-        self.writer.flush()?;
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line)?;
-        if n == 0 {
-            return Err(anyhow!("daemon disconnected"));
+        if self.client.is_none() {
+            self.client = Some(Client::connect()?);
         }
-        let val: serde_json::Value = serde_json::from_str(&line)?;
+        let client = self.client.as_mut().ok_or_else(|| anyhow!("no daemon"))?;
+        let val = match client.request(&payload) {
+            Ok(v) => v,
+            Err(e) => {
+                self.client = None;
+                return Err(e);
+            }
+        };
         if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             let err = val
                 .get("err")
@@ -201,15 +197,7 @@ impl DaemonBackend {
         }
         Ok(val)
     }
-
-    pub fn has_active_sandbox(&mut self) -> bool {
-        self.rpc(json!({"t": "sandbox_status"}))
-            .ok()
-            .and_then(|v| v.get("status")?.get("active")?.as_bool())
-            .unwrap_or(false)
-    }
 }
-
 impl ViewerBackend for DaemonBackend {
     fn source_label(&self) -> &str {
         "daemon"
@@ -1111,32 +1099,36 @@ pub fn run_viewer(
     launch_exe: Option<&str>,
     lang: Lang,
 ) -> Result<()> {
-    let backend: Box<dyn ViewerBackend> = if !standalone {
-        if let Ok(mut db) = DaemonBackend::connect() {
-            if db.has_active_sandbox() {
-                Box::new(db)
-            } else {
-                let sb = Sandbox::start(desktop_name, width, height)?;
-                if let Some(exe) = launch_exe {
-                    let _ = sb.launch(exe.to_string(), vec![], None, 3000);
-                }
-                Box::new(LocalBackend::new(sb))
-            }
-        } else {
-            let sb = Sandbox::start(desktop_name, width, height)?;
-            if let Some(exe) = launch_exe {
-                let _ = sb.launch(exe.to_string(), vec![], None, 3000);
-            }
-            Box::new(LocalBackend::new(sb))
-        }
-    } else {
+    let backend: Box<dyn ViewerBackend> = if standalone {
         let sb = Sandbox::start(desktop_name, width, height)?;
         if let Some(exe) = launch_exe {
-            let _ = sb.launch(exe.to_string(), vec![], None, 3000);
+            if let Err(e) = sb.launch(exe.to_string(), vec![], None, 3000) {
+                eprintln!("launch failed: {e}");
+            }
         }
         Box::new(LocalBackend::new(sb))
+    } else {
+        // The desktop the MCP server and the CLI work on.
+        let mut daemon = DaemonBackend::new(Client::connect_or_spawn()?);
+        daemon.rpc(json!({
+            "t": "sandbox_start",
+            "name": desktop_name,
+            "width": width,
+            "height": height
+        }))?;
+        if let Some(exe) = launch_exe {
+            let cwd = std::env::current_dir().ok();
+            if let Err(e) = daemon.rpc(json!({
+                "t": "sandbox_launch",
+                "exe": exe,
+                "cwd": cwd,
+                "wait_ms": 3000
+            })) {
+                eprintln!("launch failed: {e}");
+            }
+        }
+        Box::new(daemon)
     };
-
     let init_w = width.min(1120) as i32;
     let init_h = (((init_w as f64) * (height as f64 / width.max(1) as f64)).round() as i32
         + TOOLBAR_H)
@@ -1166,11 +1158,7 @@ pub fn run_viewer(
     Ok(())
 }
 
-/// Headless smoke verification: creates the viewer window WITHOUT calling `ShowWindow`,
-/// attaches a live isolated sandbox (Notepad + Guide ring), renders the exact composite
-/// viewer surface (toolbar + text + buttons + letterboxed canvas) to a PNG file, checks
-/// coordinate mapping, and cleans everything up without disturbing the user's screen.
-pub fn smoke_test_viewer(out_path: &str, lang: Lang) -> Result<serde_json::Value> {
+fn smoke_desktop(lang: Lang) -> Result<Sandbox> {
     let sb = Sandbox::start("PaneflyDesktop", 1280, 800)?;
     let np = sb.launch(
         "C:\\Windows\\system32\\notepad.exe".to_string(),
@@ -1188,11 +1176,23 @@ pub fn smoke_test_viewer(out_path: &str, lang: Lang) -> Result<serde_json::Value
         let _ = sb.type_text(sample, Some(h));
         let _ = sb.guide_circle(420, 260, 46);
     }
+    Ok(sb)
+}
 
+/// Headless smoke verification: creates the viewer window WITHOUT calling `ShowWindow`,
+/// renders the exact composite viewer surface (toolbar + text + buttons + letterboxed canvas)
+/// to a PNG file and checks coordinate mapping. It shows the shared desktop when the daemon
+/// has one; otherwise it starts a private one with Notepad and a guide ring.
+pub fn smoke_test_viewer(out_path: &str, lang: Lang) -> Result<serde_json::Value> {
+    let backend: Box<dyn ViewerBackend> = match DaemonBackend::attach_existing() {
+        Some(daemon) => Box::new(daemon),
+        None => Box::new(LocalBackend::new(smoke_desktop(lang)?)),
+    };
+    let source = backend.source_label().to_string();
     let cw = 1024i32;
     let ch = 682i32;
     let hwnd = create_viewer_window("Panefly Smoke", cw, ch)?;
-    let mut state = ViewerState::new(Box::new(LocalBackend::new(sb)), lang);
+    let mut state = ViewerState::new(backend, lang);
     state.refresh();
     std::thread::sleep(Duration::from_millis(65));
     state.refresh();
@@ -1235,6 +1235,7 @@ pub fn smoke_test_viewer(out_path: &str, lang: Lang) -> Result<serde_json::Value
     Ok(json!({
         "ok": true,
         "shown_on_screen": false,
+        "source": source,
         "out": out_path,
         "viewer_size": [cw, ch],
         "canvas_rect": [rect.x, rect.y, rect.w, rect.h],

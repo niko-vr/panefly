@@ -1,11 +1,17 @@
 mod bar;
 mod brain;
 mod capture;
+mod client;
 mod config;
+mod daemon;
 mod display;
+mod exec;
+mod guard;
+mod host;
 mod i18n;
 mod input;
 mod ipc;
+mod job;
 mod mcp;
 mod overlay;
 mod router;
@@ -17,21 +23,20 @@ mod voice;
 
 use anyhow::{anyhow, Result};
 use serde_json::json;
-use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
 
 use brain::http_stream::HttpStreamBrain;
 use brain::ActionCmd;
 use capture::{capture_once, frame_diff_ratio};
+use client::Client;
 use config::Config;
 use display::{enumerate_monitors, init_dpi_v2, probe_vdd, system_dpi, ParsecVddSession};
 use input::{click_xy, cursor_pos, hotkey, scroll, type_unicode};
-use ipc::{connect_door, door_dir, to_hex, verify_key_hex, DoorServer, MAX_LINE_BYTES};
 use overlay::show_guide_circle;
 use router::{parse_local_command, LocalAction};
 use safety::{redact_secrets, requires_human_confirm, KillSwitch};
 use sandbox::Sandbox;
-use std::sync::{Arc, Mutex};
+
 use uia::{
     find_window_by_title_substring, format_elements_compact, invoke_element_by_id,
     list_elements_for_hwnd, list_foreground_elements,
@@ -47,7 +52,7 @@ async fn main() -> Result<()> {
         "doctor" => cmd_doctor().await,
         "bench" => cmd_bench().await,
         "mcp" => mcp::run_stdio_mcp().await,
-        "daemon" => cmd_daemon().await,
+        "daemon" => daemon::run(args.iter().any(|a| a == "--idle-exit")),
         "ui" => cmd_ui(&args[1..]),
         "voice" => cmd_voice(&args[1..]).await,
         "live" => cmd_live(&args[1..]).await,
@@ -81,7 +86,7 @@ fn print_help() {
 Usage:
   panefly doctor                              Check Parsec VDD, DPI, monitors, DXGI/GDI, UIA, teambuff (no secrets printed)
   panefly bench                               Measure capture, UIA, Layer-0, and teambuff streaming latencies
-  panefly daemon                              Run localhost authenticated IPC daemon (door_windows-style ACL + key)
+  panefly daemon                              Own the shared hidden desktop (started on demand; ACL + key)
   panefly ui [--lang en|ru] [--smoke-out F]   Open native floating chat bar UI (or headless PNG smoke test)
   panefly voice [status|speak|listen]         Windows SAPI5 TTS + WinMM mic recording / STT upload
   panefly live [status|ask <text...>]         Layer 2 Gemini Live WebSocket client status / single turn
@@ -95,7 +100,9 @@ Usage:
   panefly local <command...>                  Run Layer-0 instant local command (<50ms, no LLM)
   panefly sandbox test [--out FILE]           Run isolated hidden-desktop self-test (zero screen/mouse/focus/clipboard impact)
   panefly sandbox view [options]              Open native viewer window (--standalone, --lang en|ru, --launch EXE, --smoke-out FILE)
-  panefly sandbox <cmd> [...]                 Control daemon sandbox (start|status|windows|launch|capture|stop)
+  panefly sandbox launch [--cwd DIR] [--wait MS] <program|url> [args...]  Open on the hidden desktop
+  panefly sandbox exec -- <command> [...]     Run a command there with this shell's input, output and exit code
+  panefly sandbox <cmd>                       Shared hidden desktop: start|status|windows|capture|stop
   panefly vdd [status|test-add]               Check or test Parsec VDD virtual monitor
   panefly run [--guide|--act] [--model M] <goal...>",
         env!("CARGO_PKG_VERSION")
@@ -240,290 +247,6 @@ async fn cmd_bench() -> Result<()> {
         "teambuff_stream": stream_res
     });
     println!("{}", serde_json::to_string_pretty(&out)?);
-    Ok(())
-}
-
-async fn cmd_daemon() -> Result<()> {
-    let ks = KillSwitch::new();
-    let _esc = ks.start_double_esc_listener(Duration::from_millis(450));
-    let sb: Arc<Mutex<Option<Sandbox>>> = Arc::new(Mutex::new(None));
-    let dir = door_dir();
-    let server = DoorServer::bind(dir.clone())?;
-    eprintln!(
-        "panefly daemon listening on 127.0.0.1:{} (door={})",
-        server.port,
-        dir.display()
-    );
-    let key = server.key;
-    for stream_res in server.listener.incoming() {
-        let stream = match stream_res {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let ks_c = ks.clone();
-        let sb_c = sb.clone();
-        std::thread::spawn(move || {
-            let mut writer = match stream.try_clone() {
-                Ok(w) => w,
-                Err(_) => return,
-            };
-            let mut reader = BufReader::new(stream);
-            let mut authed = false;
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) if n > MAX_LINE_BYTES => break,
-                    Ok(_) => {}
-                }
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
-                    continue;
-                };
-                if !authed {
-                    let got = val.get("key").and_then(|k| k.as_str()).unwrap_or("");
-                    if verify_key_hex(&key, got) {
-                        authed = true;
-                        let _ = writeln!(writer, "{}", json!({"ok": true, "t": "hello"}));
-                    } else {
-                        let _ = writeln!(writer, "{}", json!({"ok": false, "err": "bad key"}));
-                        break;
-                    }
-                    continue;
-                }
-                let t = val.get("t").and_then(|x| x.as_str()).unwrap_or("");
-                let resp = match t {
-                    "ping" => json!({"ok": true, "stopped": ks_c.is_stopped()}),
-                    "stop" => {
-                        ks_c.trigger();
-                        json!({"ok": true, "stopped": true})
-                    }
-                    "reset" => {
-                        ks_c.reset();
-                        json!({"ok": true, "stopped": false})
-                    }
-                    "monitors" => {
-                        json!({"ok": true, "monitors": enumerate_monitors(), "vdd": probe_vdd()})
-                    }
-                    "sandbox_start" => {
-                        let name = val
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("PaneflyAgent");
-                        let w = val.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
-                        let h = val.get("height").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
-                        let mut guard = sb_c.lock().unwrap();
-                        if guard.is_some() {
-                            match guard.as_ref().unwrap().status() {
-                                Ok(st) => {
-                                    json!({"ok": true, "already_running": true, "status": st})
-                                }
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            }
-                        } else {
-                            match Sandbox::start(name, w, h) {
-                                Ok(s) => {
-                                    let st = s.status().ok();
-                                    *guard = Some(s);
-                                    json!({"ok": true, "status": st})
-                                }
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            }
-                        }
-                    }
-                    "sandbox_status" => {
-                        let guard = sb_c.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => match s.status() {
-                                Ok(st) => json!({"ok": true, "status": st}),
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            },
-                            None => json!({"ok": true, "status": {"active": false}}),
-                        }
-                    }
-                    "sandbox_windows" => {
-                        let guard = sb_c.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => match s.list_windows() {
-                                Ok(ws) => json!({"ok": true, "windows": ws}),
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            },
-                            None => json!({"ok": false, "err": "sandbox not started"}),
-                        }
-                    }
-                    "sandbox_launch" => {
-                        let exe = val
-                            .get("exe")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let args: Vec<String> = val
-                            .get("args")
-                            .and_then(|v| v.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let cwd = val
-                            .get("cwd")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
-                        let wait_ms = val.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(2500);
-                        let guard = sb_c.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => match s.launch(exe, args, cwd, wait_ms) {
-                                Ok(r) => json!({"ok": true, "launch": r}),
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            },
-                            None => json!({"ok": false, "err": "sandbox not started"}),
-                        }
-                    }
-                    "sandbox_capture" => {
-                        let out_path = val.get("out").and_then(|v| v.as_str());
-                        let guard = sb_c.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => match s.capture() {
-                                Ok(frame) => {
-                                    if let Some(p) = out_path {
-                                        let save_res = if p.to_lowercase().ends_with(".jpg")
-                                            || p.to_lowercase().ends_with(".jpeg")
-                                        {
-                                            frame
-                                                .encode_jpeg(82, None)
-                                                .and_then(|(b, _, _)| Ok(std::fs::write(p, b)?))
-                                        } else {
-                                            frame
-                                                .encode_png()
-                                                .and_then(|b| Ok(std::fs::write(p, b)?))
-                                        };
-                                        if let Err(e) = save_res {
-                                            let _ = writeln!(
-                                                writer,
-                                                "{}",
-                                                json!({"ok": false, "err": e.to_string()})
-                                            );
-                                            let _ = writer.flush();
-                                            continue;
-                                        }
-                                    }
-                                    json!({"ok": true, "meta": frame.meta})
-                                }
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            },
-                            None => json!({"ok": false, "err": "sandbox not started"}),
-                        }
-                    }
-                    "sandbox_capture_frame" => {
-                        use base64::Engine;
-                        let q = val
-                            .get("quality")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(76)
-                            .clamp(25, 95) as u8;
-                        let guard = sb_c.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => match (s.capture(), s.status()) {
-                                (Ok(frame), Ok(st)) => match frame.encode_jpeg(q, None) {
-                                    Ok((jpg, w, h)) => json!({
-                                        "ok": true,
-                                        "width": w,
-                                        "height": h,
-                                        "cursor_x": st.cursor_x,
-                                        "cursor_y": st.cursor_y,
-                                        "window_count": st.window_count,
-                                        "desktop_name": st.desktop_name,
-                                        "capture_ms": frame.meta.capture_ms,
-                                        "jpeg_b64": base64::engine::general_purpose::STANDARD.encode(&jpg)
-                                    }),
-                                    Err(e) => json!({"ok": false, "err": e.to_string()}),
-                                },
-                                (Err(e), _) | (_, Err(e)) => {
-                                    json!({"ok": false, "err": e.to_string()})
-                                }
-                            },
-                            None => json!({"ok": false, "err": "sandbox not started"}),
-                        }
-                    }
-                    "sandbox_click_xy" => {
-                        let x = val.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                        let y = val.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                        let btn = val.get("button").and_then(|v| v.as_str()).unwrap_or("left");
-                        let clicks = val.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                        let guard = sb_c.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => match s.click_xy(x, y, btn, clicks) {
-                                Ok(win) => json!({"ok": true, "window": win}),
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            },
-                            None => json!({"ok": false, "err": "sandbox not started"}),
-                        }
-                    }
-                    "sandbox_move_cursor" => {
-                        let x = val.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                        let y = val.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                        let guard = sb_c.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => match s.move_cursor(x, y) {
-                                Ok((cx, cy)) => json!({"ok": true, "cursor": [cx, cy]}),
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            },
-                            None => json!({"ok": false, "err": "sandbox not started"}),
-                        }
-                    }
-                    "sandbox_scroll" => {
-                        let delta = val
-                            .get("delta_lines")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(-3) as i32;
-                        let x = val.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
-                        let y = val.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
-                        let guard = sb_c.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => match s.scroll(delta, x, y) {
-                                Ok(hwnd) => json!({"ok": true, "hwnd": hwnd}),
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            },
-                            None => json!({"ok": false, "err": "sandbox not started"}),
-                        }
-                    }
-                    "sandbox_type_text" => {
-                        let text = val.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                        let hwnd = val.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
-                        let guard = sb_c.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => match s.type_text(text, hwnd) {
-                                Ok((h, n)) => json!({"ok": true, "hwnd": h, "chars": n}),
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            },
-                            None => json!({"ok": false, "err": "sandbox not started"}),
-                        }
-                    }
-                    "sandbox_hotkey" => {
-                        let combo = val.get("combo").and_then(|v| v.as_str()).unwrap_or("");
-                        let hwnd = val.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
-                        let guard = sb_c.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => match s.hotkey(combo, hwnd) {
-                                Ok(note) => json!({"ok": true, "note": note}),
-                                Err(e) => json!({"ok": false, "err": e.to_string()}),
-                            },
-                            None => json!({"ok": false, "err": "sandbox not started"}),
-                        }
-                    }
-                    "sandbox_stop" => {
-                        let mut guard = sb_c.lock().unwrap();
-                        let pids = guard.take().map(|s| s.stop()).unwrap_or_default();
-                        json!({"ok": true, "terminated_pids": pids})
-                    }
-                    _ => json!({"ok": false, "err": "unknown msg"}),
-                };
-                let _ = writeln!(writer, "{resp}");
-                let _ = writer.flush();
-            }
-        });
-    }
     Ok(())
 }
 
@@ -947,26 +670,57 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn daemon_rpc(payload: serde_json::Value) -> Result<serde_json::Value> {
-    let dir = door_dir();
-    let (stream, key) = connect_door(&dir)?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    writeln!(writer, "{}", json!({"key": to_hex(&key)}))?;
-    writer.flush()?;
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let auth: serde_json::Value = serde_json::from_str(&line)?;
-    if auth.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(anyhow!("daemon auth failed: {auth}"));
+/// Sends one message to the shared desktop's daemon and prints the answer.
+fn print_rpc(mut client: Client, payload: serde_json::Value) -> Result<()> {
+    let resp = client.request(&payload)?;
+    println!("{}", serde_json::to_string_pretty(&resp)?);
+    match resp.get("ok").and_then(|v| v.as_bool()) {
+        Some(true) => Ok(()),
+        _ => Err(anyhow!("the request failed")),
     }
-    writeln!(writer, "{payload}")?;
-    writer.flush()?;
-    line.clear();
-    reader.read_line(&mut line)?;
-    Ok(serde_json::from_str(&line)?)
 }
 
+fn running_daemon() -> Result<Client> {
+    Client::connect().map_err(|_| anyhow!("no hidden desktop is running"))
+}
+
+/// Flags before the program belong to panefly; everything after it goes to the program.
+struct LaunchArgs {
+    cwd: Option<String>,
+    wait_ms: u64,
+    command: Vec<String>,
+}
+
+fn launch_args(args: &[String]) -> Result<LaunchArgs> {
+    let mut out = LaunchArgs {
+        cwd: None,
+        wait_ms: 2500,
+        command: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cwd" if i + 1 < args.len() => {
+                out.cwd = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--wait" if i + 1 < args.len() => {
+                out.wait_ms = args[i + 1].parse()?;
+                i += 2;
+            }
+            "--" => {
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    out.command = args[i..].to_vec();
+    if out.cwd.is_none() {
+        out.cwd = Some(std::env::current_dir()?.to_string_lossy().into_owned());
+    }
+    Ok(out)
+}
 fn cmd_sandbox(args: &[String]) -> Result<()> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
     match sub {
@@ -1104,40 +858,48 @@ fn cmd_sandbox(args: &[String]) -> Result<()> {
             Ok(())
         }
         "start" => {
-            let name = args.get(1).map(|s| s.as_str()).unwrap_or("PaneflyAgent");
-            let resp = daemon_rpc(json!({"t": "sandbox_start", "name": name}))?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            Ok(())
+            let name = args.get(1).map(|s| s.as_str()).unwrap_or(host::DEFAULT_DESKTOP);
+            print_rpc(
+                Client::connect_or_spawn()?,
+                json!({"t": "sandbox_start", "name": name}),
+            )
         }
-        "status" => {
-            let resp = daemon_rpc(json!({"t": "sandbox_status"}))?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            Ok(())
-        }
-        "windows" => {
-            let resp = daemon_rpc(json!({"t": "sandbox_windows"}))?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            Ok(())
-        }
+        "status" => match Client::connect() {
+            Ok(client) => print_rpc(client, json!({"t": "sandbox_status"})),
+            Err(_) => {
+                println!("{}", json!({"ok": true, "status": {"active": false}}));
+                Ok(())
+            }
+        },
+        "windows" => print_rpc(running_daemon()?, json!({"t": "sandbox_windows"})),
         "launch" => {
-            let exe = args.get(1).ok_or_else(|| anyhow!("usage: panefly sandbox launch <exe> [args...]"))?;
-            let rest: Vec<String> = args[2..].to_vec();
-            let resp = daemon_rpc(json!({"t": "sandbox_launch", "exe": exe, "args": rest}))?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            Ok(())
+            let launch = launch_args(&args[1..])?;
+            let (exe, rest) = launch.command.split_first().ok_or_else(|| {
+                anyhow!("usage: panefly sandbox launch [--cwd DIR] [--wait MS] <program|url> [args...]")
+            })?;
+            print_rpc(
+                Client::connect_or_spawn()?,
+                json!({"t": "sandbox_launch", "exe": exe, "args": rest, "cwd": launch.cwd, "wait_ms": launch.wait_ms}),
+            )
+        }
+        "exec" => {
+            let rest = &args[1..];
+            let rest = rest.strip_prefix(&["--".to_string()]).unwrap_or(rest);
+            std::process::exit(exec::run(rest)?);
         }
         "capture" => {
             let mut out = None;
             if let Some(pos) = args.iter().position(|x| x == "--out") {
-                out = args.get(pos + 1).cloned();
+                // The daemon has its own working directory.
+                out = args
+                    .get(pos + 1)
+                    .map(std::path::absolute)
+                    .transpose()?;
             }
-            let resp = daemon_rpc(json!({"t": "sandbox_capture", "out": out}))?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            Ok(())
-        }
-        "view" => {
+            print_rpc(running_daemon()?, json!({"t": "sandbox_capture", "out": out}))
+        }        "view" => {
             let mut standalone = false;
-            let mut name = "PaneflyAgent".to_string();
+            let mut name: Option<String> = None;
             let mut width = 1280u32;
             let mut height = 800u32;
             let mut launch_exe: Option<String> = None;
@@ -1151,7 +913,7 @@ fn cmd_sandbox(args: &[String]) -> Result<()> {
                         i += 1;
                     }
                     "--name" if i + 1 < args.len() => {
-                        name = args[i + 1].clone();
+                        name = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "--width" if i + 1 < args.len() => {
@@ -1183,19 +945,24 @@ fn cmd_sandbox(args: &[String]) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&res)?);
                 return Ok(());
             }
-            viewer::run_viewer(standalone, &name, width, height, launch_exe.as_deref(), lang)
+            let name = name.unwrap_or_else(|| {
+                    // A private desktop must not take the shared one's name.
+                    if standalone { "PaneflyStandalone" } else { host::DEFAULT_DESKTOP }.to_string()
+                });
+                viewer::run_viewer(standalone, &name, width, height, launch_exe.as_deref(), lang)
         }
-        "stop" => {
-            let resp = daemon_rpc(json!({"t": "sandbox_stop"}))?;
-            println!("{}", serde_json::to_string_pretty(&resp)?);
-            Ok(())
-        }
+        "stop" => match Client::connect() {
+            Ok(client) => print_rpc(client, json!({"t": "sandbox_stop"})),
+            Err(_) => {
+                println!("{}", json!({"ok": true, "terminated_pids": []}));
+                Ok(())
+            }
+        },
         _ => Err(anyhow!(
-            "usage: panefly sandbox [test [--out FILE]|view [--standalone] [--launch EXE] [--smoke-out FILE]|start|status|windows|launch <exe>|capture [--out FILE]|stop]"
+            "usage: panefly sandbox [test [--out FILE]|view [--standalone] [--launch EXE] [--smoke-out FILE]|start|status|windows|launch <program|url>|exec -- <command>|capture [--out FILE]|stop]"
         )),
     }
 }
-
 fn cmd_vdd(args: &[String]) -> Result<()> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
     match sub {
@@ -1226,22 +993,7 @@ fn cmd_vdd(args: &[String]) -> Result<()> {
 }
 
 fn cmd_ping() -> Result<()> {
-    let dir = door_dir();
-    let (stream, key) = connect_door(&dir)?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    writeln!(writer, "{}", json!({"key": to_hex(&key)}))?;
-    writer.flush()?;
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let auth: serde_json::Value = serde_json::from_str(&line)?;
-    if auth.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(anyhow!("daemon auth failed: {auth}"));
-    }
-    writeln!(writer, "{}", json!({"t": "ping"}))?;
-    writer.flush()?;
-    line.clear();
-    reader.read_line(&mut line)?;
-    print!("{line}");
+    let resp = Client::connect()?.request(&json!({"t": "ping"}))?;
+    println!("{resp}");
     Ok(())
 }

@@ -12,7 +12,7 @@ Grab `panefly-v0.1.0-windows-x64.zip` from [Releases](https://github.com/niko-vr
 - `i18n.rs` — EN/RU localization auto-detected from Windows UI language (`GetUserDefaultUILanguage`), overrideable via `--lang en|ru` or `PANEFLY_LANG`, with live `EN`/`RU` toggle in both UI windows.
 - `safety.rs` — double-Esc `KillSwitch` (`update_double_press` pure state machine + 2ms poller), `PrivacyGuard` blackout detection (password managers, RU/BY banks, Gosuslugi, Windows Security), `redact_secrets`, `requires_human_confirm`.
 - `sandbox.rs` — isolated hidden Win32 desktop (`CreateDesktopW`, never calls `SwitchDesktop`/`SendInput`/`SetCursorPos`) with its own worker thread (`SetThreadDesktop`), own virtual cursor, own focus, own internal clipboard (`EM_GETSEL`/`EM_REPLACESEL`), `PrintWindow(PW_RENDERFULLCONTENT)` canvas capture with sensitive-window blackout + Guide ring, UIA-first element invocation with Win32 `BM_CLICK`/`WM_SETTEXT` fallback, and synchronous `SendMessageTimeoutW(WM_CHAR)` Cyrillic input.
-- `viewer.rs` — native resizable Win32 viewer window (`panefly sandbox view`) with EN/RU dark toolbar (`Pause`/`Resume`, `Refresh`, `Snapshot`, `EN`/`RU`), bilinear letterboxed canvas scaling, accurate click/move/wheel/Unicode/shortcut forwarding (never calls `SwitchDesktop` or touches user clipboard), daemon IPC attach or standalone mode, plus headless `--smoke-out` renderer check.
+- `viewer.rs` — native resizable Win32 viewer window (`panefly sandbox view`) with EN/RU dark toolbar (`Pause`/`Resume`, `Refresh`, `Snapshot`, `EN`/`RU`), bilinear letterboxed canvas scaling, accurate click/move/wheel/Unicode/shortcut forwarding (never calls `SwitchDesktop` or touches user clipboard), shows the shared hidden desktop through the daemon (`--standalone` starts a private one), plus headless `--smoke-out` renderer check.
 - `bar.rs` — native Win32 floating chat bar (`panefly ui`) with draggable header, `Sandbox`/`Screen` mode toggle, `View`, `EN`/`RU`, native Cyrillic-safe `EDIT` input (`Enter` to run), background Layer-0 + `teambuff` streaming runner, `Say` (SAPI5 TTS), and double-Esc kill switch, plus headless `--smoke-out` renderer check.
 - `voice.rs` — pure-Rust Windows voice I/O: offline TTS via SAPI5 COM `IDispatch` (`panefly voice speak`, `--wav` file output), 16 kHz mono PCM16 mic capture via `winmm.dll`, and OpenAI-compatible `/v1/audio/transcriptions` STT upload (`PANEFLY_STT_URL` / `PANEFLY_STT_API_KEY` / `OPENAI_API_KEY`).
 - `display.rs` — Per-Monitor DPI v2, monitor enumeration, Parsec VDD IOCTL session (`ADD`, `REMOVE`, `UPDATE`, `VERSION`, 50 ms keepalive, `add_display_and_wait`, `move_window_to_monitor`) ported from `tools/windowspc-mcp`.
@@ -23,7 +23,12 @@ Grab `panefly-v0.1.0-windows-x64.zip` from [Releases](https://github.com/niko-vr
 - `overlay.rs` — non-activating click-through Win32 layered ring overlay (`UpdateLayeredWindow`, `WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST`).
 - `ipc.rs` — localhost authenticated TCP door (`%LOCALAPPDATA%\panefly\door`) with user-only SDDL ACL and 32-byte `BCryptGenRandom` key (adapted from `VenTheZone/petrunner`'s `door_windows.rs`).
 - `brain/` — compact Freefall-style command DSL, line-by-line SSE streaming client for `teambuff` (`gpt-6.1-terra`, fallback `gpt-6-luna`), and Layer 2 Gemini Live WebSocket client (`realtime_ws.rs`, `setup` + `contextWindowCompression` + `sessionResumption` + `realtimeInput` + `toolCall`/`toolResponse`, configurable via `PANEFLY_REALTIME_WS_URL`, `GEMINI_API_KEY`, or `OPENROUTER_API_KEY`).
-- `mcp.rs` — stdio JSON-RPC 2.0 MCP server (29 tools: 13 desktop + 16 isolated `sandbox_*`).
+- `mcp.rs` — stdio JSON-RPC 2.0 MCP server (29 tools: 13 desktop + 16 `sandbox_*`, which work on the shared desktop owned by the daemon).
+- `daemon.rs` / `client.rs` - one local process owns the hidden desktop; MCP servers, the CLI and the viewer are its clients. It is started on demand (never at logon) and leaves after 10 minutes without clients and without programs.
+- `host.rs` - the `sandbox_*` tool implementations run inside the daemon.
+- `job.rs` - job object holding everything started on the hidden desktop, so `stop` ends whole process trees.
+- `guard.rs` - keeps launches off the user's screen: temporary browser profiles, classic console host, refusal of programs that hand their window to a copy on the real screen (and of `operguard`, whose dialog must stay there).
+- `exec.rs` - `sandbox exec`.
 - `main.rs` — unified CLI (`doctor`, `bench`, `daemon`, `ui`, `voice`, `live`, `mcp`, `capture`, `elements`, `press`, `type`, `hotkey`, `guide`, `local`, `run`, `sandbox`, `vdd`, `ping`).
 
 ## Quick commands
@@ -32,7 +37,10 @@ Grab `panefly-v0.1.0-windows-x64.zip` from [Releases](https://github.com/niko-vr
 cargo build --release
 .\target\release\panefly.exe doctor
 .\target\release\panefly.exe ui
-.\target\release\panefly.exe sandbox view
+.\target\release\panefly.exe sandbox view                          # watch and use the shared hidden desktop
+.\target\release\panefly.exe sandbox launch https://example.com    # open something there (any agent or shell)
+.\target\release\panefly.exe sandbox exec -- pwsh -NoProfile -Command "..."
+.\target\release\panefly.exe sandbox stop                          # end everything on it
 .\target\release\panefly.exe voice status
 .\target\release\panefly.exe live status
 .\target\release\panefly.exe bench
@@ -78,7 +86,22 @@ cargo build --release
   - WinMM mic capture + HTTP `/v1/audio/transcriptions` client implemented; note that `teambuff` currently denies `whisper-1` (`403`), so STT needs `PANEFLY_STT_URL` + key or `OPENAI_API_KEY`.
 - Layer 2 WebSocket (`panefly live`): full Gemini Live `BidiGenerateContent` client (`setup`, `contextWindowCompression`, `sessionResumption`, `realtimeInput`, `toolCall`/`toolResponse`) verified against an in-process mock WS server; `live status` masks endpoint and detects `env:GEMINI_API_KEY` without printing secrets.
 
+## Verified (2027-01-01, shared hidden desktop, debug build, unreleased)
+
+- `cargo test` 19/19.
+- A Notepad opened with `sandbox launch` was visible to a separate `panefly mcp` process and in the viewer's headless render (`source: daemon`).
+- Chrome with a temporary profile on the hidden desktop: click, Cyrillic typing and `enter` changed the page as expected.
+- `sandbox stop` ended the whole Chrome tree and removed the temporary profile; other Chrome processes were left alone.
+- `sandbox exec` returned the command's output and exit code.
+- `operguard`, `explorer`, `wt`, `code` and `ms-settings:` launches were refused.
+- Not checked: the 10-minute idle exit, Firefox and Edge, a long session.
+
 ## Known limits & next steps
+
+- The hidden desktop is not a security boundary: programs on it run as the same user with the same files and app data. Only browsers get a separate profile.
+- Browser logins are not carried over; the temporary profile is removed on stop.
+- A console program started by a graphical app that is already on the hidden desktop may still open in Windows Terminal on the real screen.
+- Apps that keep a single running copy can pass a launch to the real screen; the known ones are refused, the list is not complete.
 
 - Windows 11 only (built directly on Win32 `CreateDesktopW`, DXGI, UIA, `SendInput`).
 - Guard main-screen `type` and `hotkey` with an explicit foreground-HWND check (`--expect-hwnd`) before sending input: during early testing, `SetForegroundWindow` failed silently and `SendInput` typed into Discord instead of Notepad.
