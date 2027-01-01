@@ -15,7 +15,7 @@ use serde_json::json;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -27,11 +27,17 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_NODEREFERENCELINKS,
+    OPENFILENAMEW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11,
     VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_NEXT,
     VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetMessageW, GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage,
@@ -41,6 +47,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SIZE, WM_TIMER,
     WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowTextW, MoveWindow, PostMessageW, SendMessageW, SetWindowTextW, ES_AUTOHSCROLL,
+    WINDOW_STYLE, WM_APP, WM_DROPFILES, WM_SETFONT, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
+    WS_VISIBLE,
+};
 
 use crate::client::Client;
 use crate::config::app_data_dir;
@@ -49,6 +60,11 @@ use crate::safety::KillSwitch;
 use crate::sandbox::Sandbox;
 
 const TOOLBAR_H: i32 = 42;
+const RUNBAR_H: i32 = 36;
+/// Both rows above the picture of the hidden desktop.
+const HEADER_H: i32 = TOOLBAR_H + RUNBAR_H;
+const WM_APP_PICK_FILE: u32 = WM_APP + 1;
+const EDIT_LEFT: i32 = 92;
 const TIMER_REFRESH_ID: usize = 1;
 const REFRESH_MS: u32 = 80; // ~12.5 fps
 const CF_UNICODETEXT: u32 = 13;
@@ -80,6 +96,9 @@ pub enum BtnId {
     Refresh,
     Snapshot,
     Stop,
+    Run,
+    OpenFile,
+    Browser,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +125,8 @@ pub trait ViewerBackend {
     fn scroll(&mut self, delta_lines: i32, x: i32, y: i32) -> Result<()>;
     fn type_text(&mut self, text: &str) -> Result<()>;
     fn hotkey(&mut self, combo: &str) -> Result<()>;
+    /// Starts a program on the desktop for the user; `false` when no window showed up.
+    fn launch(&mut self, exe: &str, args: &[String]) -> Result<bool>;
 }
 
 pub struct LocalBackend {
@@ -165,6 +186,13 @@ impl ViewerBackend for LocalBackend {
     fn hotkey(&mut self, combo: &str) -> Result<()> {
         let _ = self.sandbox.acting(true, |s| s.hotkey(combo, None))?;
         Ok(())
+    }
+
+    fn launch(&mut self, exe: &str, args: &[String]) -> Result<bool> {
+        let started = self.sandbox.acting(true, |s| {
+            s.launch(exe.to_string(), args.to_vec(), home_dir(), 1500)
+        })?;
+        Ok(started.hwnd.is_some())
     }
 }
 
@@ -295,18 +323,30 @@ impl ViewerBackend for DaemonBackend {
         }))?;
         Ok(())
     }
+
+    fn launch(&mut self, exe: &str, args: &[String]) -> Result<bool> {
+        let resp = self.rpc(json!({
+            "t": "sandbox_launch",
+            "user": true,
+            "exe": exe,
+            "args": args,
+            "cwd": home_dir(),
+            "wait_ms": 1500
+        }))?;
+        Ok(resp["launch"]["hwnd"].is_i64())
+    }
 }
 
 pub fn compute_canvas_rect(client_w: i32, client_h: i32, src_w: u32, src_h: u32) -> CanvasRect {
     let area_w = client_w.max(1) as f64;
-    let area_h = (client_h - TOOLBAR_H).max(1) as f64;
+    let area_h = (client_h - HEADER_H).max(1) as f64;
     let sw = src_w.max(1) as f64;
     let sh = src_h.max(1) as f64;
     let scale = (area_w / sw).min(area_h / sh);
     let draw_w = (sw * scale).round().max(1.0) as i32;
     let draw_h = (sh * scale).round().max(1.0) as i32;
     let x = ((area_w - draw_w as f64) * 0.5).round() as i32;
-    let y = TOOLBAR_H + ((area_h - draw_h as f64) * 0.5).round() as i32;
+    let y = HEADER_H + ((area_h - draw_h as f64) * 0.5).round() as i32;
     CanvasRect {
         x,
         y,
@@ -333,6 +373,143 @@ pub fn client_to_sandbox(
     let sx = (rx * src_w as f64).floor() as i32;
     let sy = (ry * src_h as f64).floor() as i32;
     Some((sx.clamp(0, src_w as i32 - 1), sy.clamp(0, src_h as i32 - 1)))
+}
+
+fn home_dir() -> Option<String> {
+    std::env::var("USERPROFILE").ok()
+}
+
+/// What the user typed into the address bar: a path, a link or a command line.
+pub fn parse_target(input: &str) -> Option<(String, Vec<String>)> {
+    let text = input.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let bare = text.trim_matches('"');
+    if std::path::Path::new(bare).is_file() {
+        return Some((bare.to_string(), Vec::new()));
+    }
+    let lower = text.to_ascii_lowercase();
+    let host = lower.split('/').next().unwrap_or("");
+    let site = !text.contains([' ', '\\', ':'])
+        && host.rsplit_once('.').is_some_and(|(name, zone)| {
+            !name.is_empty() && !["exe", "com.exe", "bat", "cmd", "lnk", "msc"].contains(&zone)
+        });
+    if site {
+        return Some((format!("https://{text}"), Vec::new()));
+    }
+    // The program may be quoted; the rest follows the usual rules for arguments.
+    let (program, rest) = match text.strip_prefix('"').and_then(|t| t.split_once('"')) {
+        Some(parts) => parts,
+        None => text.split_once(' ').unwrap_or((text, "")),
+    };
+    Some((program.to_string(), crate::shell::split_command_line(rest)))
+}
+
+/// The buttons of the second row, right of the address bar.
+pub fn layout_run_buttons(client_w: i32, lang: Lang) -> Vec<ToolbarButton> {
+    let mut right = client_w - 10;
+    let h = 26;
+    let y = TOOLBAR_H + (RUNBAR_H - h) / 2 - 2;
+    [
+        (BtnId::Browser, lang.browser(), 82),
+        (BtnId::OpenFile, lang.pick_file(), 68),
+        (BtnId::Run, lang.run_button(), 88),
+    ]
+    .into_iter()
+    .map(|(id, label, w)| {
+        let x = right - w;
+        right = x - 6;
+        ToolbarButton {
+            id,
+            label: label.to_string(),
+            x,
+            y,
+            w,
+            h,
+        }
+    })
+    .collect()
+}
+
+fn pick_file(owner: HWND) -> Option<String> {
+    let mut file = vec![0u16; 4096];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        // Shortcuts are resolved by the launch itself, which keeps their arguments.
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_NODEREFERENCELINKS,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return None;
+    }
+    let end = file.iter().position(|&c| c == 0)?;
+    Some(String::from_utf16_lossy(&file[..end]))
+}
+
+fn dropped_files(drop: HDROP) -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, None);
+        for i in 0..count {
+            let mut buf = vec![0u16; 4096];
+            let n = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+            out.push(String::from_utf16_lossy(&buf[..n]));
+        }
+        DragFinish(drop);
+    }
+    out
+}
+
+fn window_text(hwnd: HWND) -> String {
+    let mut buf = vec![0u16; 4096];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+fn create_address_bar(parent: HWND, font: isize) -> Result<HWND> {
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+        let edit = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            w!("EDIT"),
+            PCWSTR::null(),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            0,
+            0,
+            0,
+            0,
+            parent,
+            None,
+            hinst,
+            None,
+        )?;
+        SendMessageW(edit, WM_SETFONT, WPARAM(font as usize), LPARAM(1));
+        DragAcceptFiles(parent, true);
+        place_address_bar(parent, edit);
+        Ok(edit)
+    }
+}
+
+fn place_address_bar(parent: HWND, edit: HWND) {
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(parent, &mut rc);
+        // The label language does not move the buttons.
+        let buttons = layout_run_buttons(rc.right - rc.left, Lang::En);
+        let end = buttons.iter().map(|b| b.x).min().unwrap_or(rc.right) - 6;
+        let _ = MoveWindow(
+            edit,
+            EDIT_LEFT,
+            TOOLBAR_H + 3,
+            (end - EDIT_LEFT).max(60),
+            26,
+            true,
+        );
+    }
 }
 
 pub fn layout_toolbar_buttons(
@@ -526,6 +703,8 @@ struct ViewerState {
     ks: KillSwitch,
     /// The stop state the toolbar shows, which is what a click on its button answers to.
     shown_stopped: bool,
+    /// The address bar.
+    edit: HWND,
 }
 
 impl ViewerState {
@@ -556,7 +735,7 @@ impl ViewerState {
             frame: None,
             canvas_rect: CanvasRect {
                 x: 0,
-                y: TOOLBAR_H,
+                y: HEADER_H,
                 w: 1,
                 h: 1,
             },
@@ -572,6 +751,7 @@ impl ViewerState {
             ui_font,
             ks: KillSwitch::new(),
             shown_stopped: false,
+            edit: HWND::default(),
         }
     }
 
@@ -633,6 +813,30 @@ impl ViewerState {
         }
     }
 
+    fn open(&mut self, exe: &str, args: &[String]) -> bool {
+        let seconds = |n| Instant::now() + Duration::from_secs(n);
+        let result = self.backend.launch(exe, args);
+        let started = result.is_ok();
+        let message = match result {
+            Ok(true) => (self.lang.opening(exe), seconds(2)),
+            Ok(false) => (self.lang.no_window().to_string(), seconds(6)),
+            Err(e) => (self.lang.open_failed(&e.to_string()), seconds(10)),
+        };
+        self.flash_msg = Some(message);
+        self.refresh();
+        started
+    }
+
+    fn run_typed(&mut self) {
+        if let Some((exe, args)) = parse_target(&window_text(self.edit)) {
+            if self.open(&exe, &args) {
+                unsafe {
+                    let _ = SetWindowTextW(self.edit, None);
+                }
+            }
+        }
+    }
+
     fn save_snapshot(&mut self) {
         let Some(ref f) = self.frame else {
             self.flash_msg = Some((
@@ -683,16 +887,18 @@ impl ViewerState {
         let ch = ch.max(1);
         let stopped = self.ks.is_stopped();
         self.shown_stopped = stopped;
-        let buttons = layout_toolbar_buttons(cw, self.paused, stopped, self.lang);
+        let mut buttons = layout_toolbar_buttons(cw, self.paused, stopped, self.lang);
+        let text_right = buttons.iter().map(|b| b.x).min().unwrap_or(cw - 12) - 12;
+        buttons.extend(layout_run_buttons(cw, self.lang));
         self.buttons = buttons.clone();
         let canvas_rect = if let Some(ref f) = self.frame {
             compute_canvas_rect(cw, ch, f.width, f.height)
         } else {
             CanvasRect {
                 x: 0,
-                y: TOOLBAR_H,
+                y: HEADER_H,
                 w: cw,
-                h: (ch - TOOLBAR_H).max(1),
+                h: (ch - HEADER_H).max(1),
             }
         };
         self.canvas_rect = canvas_rect;
@@ -718,8 +924,8 @@ impl ViewerState {
                 // Dark letterbox backdrop (#0D1117 in BGR)
                 fill_rect_bgra(buf, cw, ch, 0, 0, cw, ch, [0x17, 0x11, 0x0D]);
                 // Toolbar surface (#161B22 in BGR) + subtle bottom hairline (#30363D)
-                fill_rect_bgra(buf, cw, ch, 0, 0, cw, TOOLBAR_H, [0x22, 0x1B, 0x16]);
-                fill_rect_bgra(buf, cw, ch, 0, TOOLBAR_H - 1, cw, 1, [0x3D, 0x36, 0x30]);
+                fill_rect_bgra(buf, cw, ch, 0, 0, cw, HEADER_H, [0x22, 0x1B, 0x16]);
+                fill_rect_bgra(buf, cw, ch, 0, HEADER_H - 1, cw, 1, [0x3D, 0x36, 0x30]);
 
                 // Status dot (green when live, amber when paused, red on error)
                 let dot_bgr = if self.last_error.is_some() || stopped {
@@ -786,7 +992,19 @@ impl ViewerState {
             SetBkMode(hdc_mem, TRANSPARENT);
             SetTextColor(hdc_mem, COLORREF(0x00F0EAE6)); // soft off-white
 
-            let text_right = buttons.iter().map(|b| b.x).min().unwrap_or(cw - 12) - 12;
+            let mut label_u16: Vec<u16> = self.lang.run_label().encode_utf16().collect();
+            let mut label_rc = RECT {
+                left: 12,
+                top: TOOLBAR_H,
+                right: EDIT_LEFT - 4,
+                bottom: HEADER_H - 4,
+            };
+            DrawTextW(
+                hdc_mem,
+                &mut label_u16,
+                &mut label_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
             let mut status_rc = RECT {
                 left: 28,
                 top: 0,
@@ -937,6 +1155,7 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
+            place_address_bar(hwnd, state.edit);
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
@@ -1012,6 +1231,18 @@ unsafe extern "system" fn wnd_proc(
                             state.save_snapshot();
                             let _ = InvalidateRect(hwnd, None, false);
                         }
+                        BtnId::Run => {
+                            state.run_typed();
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        BtnId::Browser => {
+                            state.open("chrome", &[]);
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        // The dialog runs its own message loop, so it opens outside this one.
+                        BtnId::OpenFile => {
+                            let _ = PostMessageW(hwnd, WM_APP_PICK_FILE, WPARAM(0), LPARAM(0));
+                        }
                         BtnId::Stop => {
                             // Never resumes unless the button offered it.
                             if state.shown_stopped {
@@ -1025,6 +1256,8 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
             }
+            // Typing now goes to the hidden desktop, not to the address bar.
+            let _ = SetFocus(hwnd);
             let (btn_name, clicks) = match msg {
                 WM_LBUTTONDBLCLK => ("left", 2),
                 WM_RBUTTONDOWN => ("right", 1),
@@ -1113,6 +1346,13 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DROPFILES => {
+            for file in dropped_files(HDROP(wparam.0 as *mut c_void)) {
+                state.open(&file, &[]);
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
         WM_CLOSE => {
             let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
             let _ = DestroyWindow(hwnd);
@@ -1152,7 +1392,7 @@ fn create_viewer_window(title: &str, client_w: i32, client_h: i32) -> Result<HWN
             WS_EX_APPWINDOW,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title_w.as_ptr()),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             wr.right - wr.left,
@@ -1177,6 +1417,9 @@ pub fn run_viewer(
     launch_exe: Option<&str>,
     lang: Lang,
 ) -> Result<()> {
+    if !standalone && launch_exe.is_none() && crate::tray::focus_viewer() {
+        return Ok(());
+    }
     let backend: Box<dyn ViewerBackend> = if standalone {
         let sb = Sandbox::start(desktop_name, width, height)?;
         if let Some(exe) = launch_exe {
@@ -1209,13 +1452,14 @@ pub fn run_viewer(
     };
     let init_w = width.min(1120) as i32;
     let init_h = (((init_w as f64) * (height as f64 / width.max(1) as f64)).round() as i32
-        + TOOLBAR_H)
+        + HEADER_H)
         .min(780);
     let title = lang.viewer_title(backend.source_label());
     let hwnd = create_viewer_window(&title, init_w, init_h)?;
 
     let mut state = Box::new(ViewerState::new(backend, lang));
     state.ks.start_hotkey_listener();
+    state.edit = create_address_bar(hwnd, state.ui_font)?;
     state.refresh();
     let state_ptr = &mut *state as *mut ViewerState;
 
@@ -1226,6 +1470,20 @@ pub fn run_viewer(
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_APP_PICK_FILE {
+                if let Some(file) = pick_file(hwnd) {
+                    (*state_ptr).open(&file, &[]);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                continue;
+            }
+            let edit = (*state_ptr).edit;
+            if msg.hwnd == edit && msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize
+            {
+                (*state_ptr).run_typed();
+                let _ = InvalidateRect(hwnd, None, false);
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -1331,15 +1589,15 @@ mod tests {
 
     #[test]
     fn test_canvas_letterbox_and_mapping() {
-        let r = compute_canvas_rect(1024, 682, 1280, 800);
-        // 682 - 42 = 640 => exact 16:10 fit (1024x640) at (0, 42)
+        let r = compute_canvas_rect(1024, 718, 1280, 800);
+        // 718 - 78 = 640 => exact 16:10 fit (1024x640) below the header
         assert_eq!(r.x, 0);
-        assert_eq!(r.y, TOOLBAR_H);
+        assert_eq!(r.y, HEADER_H);
         assert_eq!(r.w, 1024);
         assert_eq!(r.h, 640);
-        assert_eq!(client_to_sandbox(0, TOOLBAR_H, r, 1280, 800), Some((0, 0)));
+        assert_eq!(client_to_sandbox(0, HEADER_H, r, 1280, 800), Some((0, 0)));
         assert_eq!(
-            client_to_sandbox(512, TOOLBAR_H + 320, r, 1280, 800),
+            client_to_sandbox(512, HEADER_H + 320, r, 1280, 800),
             Some((640, 400))
         );
         assert_eq!(client_to_sandbox(512, 10, r, 1280, 800), None);
@@ -1364,6 +1622,21 @@ mod tests {
             layout_toolbar_buttons(1024, true, true, Lang::En)[3].label,
             "Resume"
         );
+    }
+
+    #[test]
+    fn address_bar_input() {
+        let parsed = |s| parse_target(s).unwrap();
+        assert_eq!(parsed("example.com/a").0, "https://example.com/a");
+        assert_eq!(parsed("notepad.exe").0, "notepad.exe");
+        let (exe, args) = parsed(r#""C:\a b\x.exe" -v "c d""#);
+        assert_eq!(exe, r"C:\a b\x.exe");
+        assert_eq!(args, ["-v", "c d"]);
+        assert_eq!(
+            parsed("pwsh -NoLogo"),
+            ("pwsh".into(), vec!["-NoLogo".into()])
+        );
+        assert!(parse_target("  ").is_none());
     }
 
     #[test]

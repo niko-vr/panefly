@@ -17,6 +17,8 @@ mod overlay;
 mod router;
 mod safety;
 mod sandbox;
+mod shell;
+mod tray;
 mod uia;
 mod viewer;
 mod voice;
@@ -74,6 +76,10 @@ async fn main() -> Result<()> {
         "mcp" => mcp::run_stdio_mcp().await,
         "daemon" => daemon::run(args.iter().any(|a| a == "--idle-exit")),
         "ui" => cmd_ui(&args[1..]),
+        "shortcut" => {
+            println!("{}", shell::create_desktop_shortcut()?.display());
+            Ok(())
+        }
         "voice" => cmd_voice(&args[1..]).await,
         "live" => cmd_live(&args[1..]).await,
         "capture" => cmd_capture(&args[1..]),
@@ -112,6 +118,7 @@ Usage:
   panefly bench                               Measure capture, UIA, Layer-0, and teambuff streaming latencies
   panefly daemon                              Own the shared hidden desktop (started on demand; ACL + key)
   panefly ui [--lang en|ru] [--smoke-out F]   Open native floating chat bar UI (or headless PNG smoke test)
+  panefly shortcut                             Put a Panefly shortcut to the agent screen on the desktop
   panefly voice [status|speak|listen]         Windows SAPI5 TTS + WinMM mic recording / STT upload
   panefly live [status|ask <text...>]         Layer 2 Gemini Live WebSocket client status / single turn
   panefly mcp                                 Run stdio JSON-RPC 2.0 MCP server for OpenCode

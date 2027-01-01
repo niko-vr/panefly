@@ -35,11 +35,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageW,
-    SetWindowPos, BM_CLICK, HWND_TOP, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
-    WM_CHAR, WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTEXT,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SendMessageTimeoutW, SendMessageW, SetWindowPos, BM_CLICK, HTCLOSE, HWND_TOP, SMTO_ABORTIFHUNG,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WM_CHAR, WM_CLOSE, WM_GETTEXT,
+    WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETTEXT,
 };
 
 use crate::capture::{fast_frame_hash, CaptureMeta, RawFrame};
@@ -839,16 +840,22 @@ fn send_wm_char_text(target: HWND, text: &str, stop: Option<&KillSwitch>) -> usi
                 continue;
             }
             let mut units = [0u16; 2];
-            for u in ch.encode_utf16(&mut units) {
-                let _ = SendMessageTimeoutW(
+            let delivered = ch.encode_utf16(&mut units).iter().all(|u| {
+                // A busy window gets time to take the character; one that never does ends the
+                // typing here instead of losing it silently.
+                SendMessageTimeoutW(
                     target,
                     WM_CHAR,
                     WPARAM(*u as usize),
                     LPARAM(1),
                     SMTO_ABORTIFHUNG,
-                    200,
+                    2000,
                     Some(&mut _res),
-                );
+                )
+                .0 != 0
+            });
+            if !delivered {
+                break;
             }
             count += 1;
         }
@@ -1253,6 +1260,7 @@ fn sandbox_worker(
             } => {
                 let _ = reply.send(launch_process(
                     &mut state,
+                    by_user,
                     &exe,
                     &args,
                     cwd.as_deref(),
@@ -1296,6 +1304,14 @@ fn sandbox_worker(
                     continue;
                 };
                 let top = HWND(win.hwnd as *mut _);
+                // The close button is outside the client area, where posted clicks do nothing.
+                if button.trim().eq_ignore_ascii_case("left") && hits_close_button(top, x, y) {
+                    unsafe {
+                        let _ = PostMessageW(top, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    let _ = reply.send(Ok(win));
+                    continue;
+                }
                 let target = find_child_at_point(top, x, y);
                 state.focused_hwnd = Some(win.hwnd);
                 state.focused_child = Some(target.0 as isize);
@@ -1675,15 +1691,34 @@ fn sandbox_worker(
     }
 }
 
+fn hits_close_button(top: HWND, x: i32, y: i32) -> bool {
+    let point = LPARAM((((y as u16 as u32) << 16) | x as u16 as u32) as isize);
+    let mut hit = 0usize;
+    unsafe {
+        SendMessageTimeoutW(
+            top,
+            WM_NCHITTEST,
+            WPARAM(0),
+            point,
+            SMTO_ABORTIFHUNG,
+            500,
+            Some(&mut hit),
+        );
+    }
+    hit == HTCLOSE as usize
+}
+
 fn launch_process(
     state: &mut WorkerState,
+    by_user: bool,
     exe: &str,
     args: &[String],
     cwd: Option<&str>,
     wait_window_ms: u64,
 ) -> Result<SandboxLaunchResult> {
     let profiles = crate::guard::agent_profile_root();
-    let prepared = crate::guard::prepare(exe, args, cwd, &profiles, true)?;
+    let prepared = crate::guard::prepare(exe, args, cwd, &profiles, true, by_user)?;
+    let cwd = prepared.cwd.as_deref().or(cwd);
     let desktop_path = format!("WinSta0\\{}", state.name);
     let mut cmd_w = wide_nul(&prepared.command_line);
     let mut desktop_w = wide_nul(&desktop_path);

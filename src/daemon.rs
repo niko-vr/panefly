@@ -55,6 +55,26 @@ pub fn run(idle_exit: bool) -> Result<()> {
     );
     let key = server.key;
 
+    // Headless runs set PANEFLY_NO_TRAY.
+    if std::env::var_os("PANEFLY_NO_TRAY").is_none() {
+        let (busy, close) = (state.clone(), state.clone());
+        crate::tray::spawn(crate::tray::Hooks {
+            busy: Box::new(move || {
+                let guard = busy.sandbox.try_lock().ok()?;
+                let Some(s) = guard.as_ref() else {
+                    return Some(false);
+                };
+                let st = s.status().ok()?;
+                Some(st.process_count > 0 || st.window_count > 0)
+            }),
+            close_all: Box::new(move || {
+                if let Some(s) = close.sandbox.lock().unwrap().take() {
+                    s.stop();
+                }
+            }),
+        });
+    }
+
     if idle_exit {
         let state = state.clone();
         std::thread::spawn(move || loop {
@@ -93,6 +113,7 @@ fn exit_if_idle(state: &State) {
             s.stop();
         }
         let _ = std::fs::remove_file(door_dir().join("door"));
+        crate::tray::remove();
         std::process::exit(0);
     }
 }
@@ -242,7 +263,9 @@ fn handle(state: &State, val: &Value) -> Value {
             let cwd = str_of("cwd").map(|s| s.to_string());
             let wait_ms = uint("wait_ms").unwrap_or(2500);
             let mut guard = state.sandbox.lock().unwrap();
-            match ensure_started(&mut guard).and_then(|s| s.launch(exe, args, cwd, wait_ms)) {
+            match ensure_started(&mut guard)
+                .and_then(|s| s.acting(by_user, |s| s.launch(exe, args, cwd, wait_ms)))
+            {
                 Ok(r) => json!({"ok": true, "launch": r}),
                 Err(e) => fail(e),
             }

@@ -1,6 +1,6 @@
 # panefly
 
-Pure Rust Windows 11 desktop AI agent (single ~3.15 MB binary, no Python, no Electron, no autostart).
+Pure Rust Windows 11 desktop AI agent (no Python, no Electron, no autostart).
 
 ## Download
 
@@ -12,7 +12,7 @@ Grab `panefly-v0.2.0-windows-x64.zip` from [Releases](https://github.com/niko-vr
 - `i18n.rs` — EN/RU localization auto-detected from Windows UI language (`GetUserDefaultUILanguage`), overrideable via `--lang en|ru` or `PANEFLY_LANG`, with live `EN`/`RU` toggle in both UI windows.
 - `safety.rs` — `KillSwitch` (emergency stop shared by all panefly processes, see below), `PrivacyGuard` blackout detection (password managers, RU/BY banks, Gosuslugi, Windows Security), `redact_secrets`, `requires_human_confirm`.
 - `sandbox.rs` — isolated hidden Win32 desktop (`CreateDesktopW`, never calls `SwitchDesktop`/`SendInput`/`SetCursorPos`) with its own worker thread (`SetThreadDesktop`), own virtual cursor, own focus, own internal clipboard (`EM_GETSEL`/`EM_REPLACESEL`), `PrintWindow(PW_RENDERFULLCONTENT)` canvas capture with sensitive-window blackout + Guide ring, UIA-first element invocation with Win32 `BM_CLICK`/`WM_SETTEXT` fallback, and synchronous `SendMessageTimeoutW(WM_CHAR)` Cyrillic input.
-- `viewer.rs` — native resizable Win32 viewer window (`panefly sandbox view`) with EN/RU dark toolbar (`Stop agents`/`Allow agents`, `Pause`/`Resume`, `Refresh`, `Snapshot`, `EN`/`RU`), bilinear letterboxed canvas scaling, accurate click/move/wheel/Unicode/shortcut forwarding (never calls `SwitchDesktop`; reads the user's clipboard only when they press `Ctrl+V` in it), shows the shared hidden desktop through the daemon (`--standalone` starts a private one), plus headless `--smoke-out` renderer check.
+- `viewer.rs` — native resizable Win32 viewer window (`panefly sandbox view`) with EN/RU dark toolbar (`Stop agents`/`Allow agents`, `Pause`/`Resume`, `Refresh`, `Snapshot`, `EN`/`RU`), bilinear letterboxed canvas scaling, accurate click/move/wheel/Unicode/shortcut forwarding (never calls `SwitchDesktop`; reads the user's clipboard only when they press `Ctrl+V` in it), a Run bar to open things there, shows the shared hidden desktop through the daemon (`--standalone` starts a private one), plus headless `--smoke-out` renderer check.
 - `bar.rs` — native Win32 floating chat bar (`panefly ui`) with draggable header, `Sandbox`/`Screen` mode toggle, `View`, `EN`/`RU`, native Cyrillic-safe `EDIT` input (`Enter` to run), background Layer-0 + `teambuff` streaming runner, `Say` (SAPI5 TTS), and the emergency stop, plus headless `--smoke-out` renderer check.
 - `voice.rs` — pure-Rust Windows voice I/O: offline TTS via SAPI5 COM `IDispatch` (`panefly voice speak`, `--wav` file output), 16 kHz mono PCM16 mic capture via `winmm.dll`, and OpenAI-compatible `/v1/audio/transcriptions` STT upload (`PANEFLY_STT_URL` / `PANEFLY_STT_API_KEY` / `OPENAI_API_KEY`).
 - `display.rs` — Per-Monitor DPI v2, monitor enumeration, Parsec VDD IOCTL session (`ADD`, `REMOVE`, `UPDATE`, `VERSION`, 50 ms keepalive, `add_display_and_wait`, `move_window_to_monitor`) ported from `tools/windowspc-mcp`.
@@ -29,7 +29,18 @@ Grab `panefly-v0.2.0-windows-x64.zip` from [Releases](https://github.com/niko-vr
 - `job.rs` - job object holding everything started on the hidden desktop, so `stop` ends whole process trees.
 - `guard.rs` - keeps launches off the user's screen: a separate browser profile for agents, classic console host, refusal of programs that hand their window to a copy on the real screen (and of `operguard`, whose dialog must stay there).
 - `exec.rs` - `sandbox exec`.
+- `tray.rs` - tray icon of the daemon.
+- `shell.rs` - shortcuts, file associations, command line splitting, icon; `panefly shortcut`.
+- `bin/paneflyw.rs` - `paneflyw.exe`, opens the viewer without a console window (what the desktop shortcut runs).
 - `main.rs` — unified CLI (`doctor`, `bench`, `daemon`, `ui`, `voice`, `live`, `mcp`, `capture`, `elements`, `press`, `type`, `hotkey`, `guide`, `local`, `run`, `sandbox`, `vdd`, `ping`).
+
+## Watching and using the screen
+
+`panefly shortcut` puts a `Panefly` shortcut on the desktop. It opens the viewer, or brings it to the front if it is already open. Keep `paneflyw.exe` next to `panefly.exe`.
+
+While the daemon runs it keeps a tray icon. When programs appear on the hidden desktop and no viewer is open, it shows a notification; nothing opens by itself. Click the icon or the notification to see the screen; the menu also stops the agents or closes everything there. Set `PANEFLY_NO_TRAY` to run without the icon.
+
+The second row of the viewer opens things on the hidden desktop: type a program, file, web address or command line and press `Enter`, pick a file with `File…`, drop files on the window, or press `Browser`. Store apps, Windows Terminal and Explorer windows cannot open there. A document that Windows would open in a Store app goes to Notepad or a browser instead. An app that keeps a single copy can be opened from the viewer only while it is not already running.
 
 ## Emergency stop
 
@@ -49,6 +60,7 @@ Chrome, Edge and other browsers opened on the hidden desktop use a separate prof
 cargo build --release
 .\target\release\panefly.exe doctor
 .\target\release\panefly.exe ui
+.\target\release\panefly.exe shortcut                              # desktop shortcut that opens the screen
 .\target\release\panefly.exe sandbox view                          # watch and use the shared hidden desktop
 .\target\release\panefly.exe sandbox launch https://example.com    # open something there (any agent or shell)
 .\target\release\panefly.exe sandbox exec -- pwsh -NoProfile -Command "..."
@@ -118,6 +130,13 @@ cargo build --release
 - The viewer's `Stop agents` button made `sandbox_launch`, `sandbox_type_text`, `sandbox launch` and `sandbox exec` refuse, and `stop_agent` could not resume.
 - Not checked: the keyboard chords on a real keyboard, the 10-minute idle exit, Firefox and Edge, a long session.
 
+## Verified (2027-01-02, run bar and tray, debug build, unreleased)
+
+- `cargo test` 30/30.
+- With the viewer itself running on the hidden desktop: a program name, a `.txt` path, a shortcut with arguments, the `File…` button and the `Browser` button opened what was asked, and the title bar close button closed a window.
+- The daemon added its tray icon.
+- Not checked: clicking the tray icon and its menu, how the notification looks, drag and drop.
+
 ## Known limits & next steps
 
 - The hidden desktop is not a security boundary: programs on it run as the same user with the same files and app data. Only browsers get a separate profile.
@@ -126,7 +145,8 @@ cargo build --release
 - `sandbox stop` ends everything on the hidden desktop, including what other agents opened there.
 - Only the command line of a launch is checked. A script or an encoded command run by a shell can still start a browser with the user's own profile.
 - A console program started by a graphical app or by `start` from a shell that is already on the hidden desktop may still open in Windows Terminal on the real screen.
-- Apps that keep a single running copy can pass a launch to the real screen; the known ones are refused, the list is not complete.
+- Apps that keep a single running copy can pass a launch to the real screen; the known ones are refused for agents (and for the user while they are running), the list is not complete.
+- What the user opens and signs into on the hidden desktop can be used by agents too.
 
 - Windows 11 only (built directly on Win32 `CreateDesktopW`, DXGI, UIA, `SendInput`).
 - Guard main-screen `type` and `hotkey` with an explicit foreground-HWND check (`--expect-hwnd`) before sending input: during early testing, `SetForegroundWindow` failed silently and `SendInput` typed into Discord instead of Notepad.

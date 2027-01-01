@@ -12,6 +12,8 @@ pub const CONSOLE_COMMAND: &str = "__console";
 #[derive(Debug)]
 pub struct Prepared {
     pub command_line: String,
+    /// Working directory a shortcut asks for.
+    pub cwd: Option<String>,
     pub agent_profile: bool,
 }
 
@@ -150,6 +152,12 @@ fn resolve_program(exe: &str, cwd: Option<&str>) -> Option<PathBuf> {
         .find_map(|d| with_extensions(d.join(exe)))
 }
 
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| extensions.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 /// PE subsystem 3: the program allocates a console when started without one.
 fn is_console_program(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
@@ -170,6 +178,42 @@ fn is_console_program(path: &Path) -> bool {
 
 /// The only switches passed to a browser on the agent profile. Anything else could copy the
 /// user's logins out: debugging ports, network logs, extensions, proxies.
+/// Store apps (and their aliases) refuse the desktop's job and may open elsewhere.
+fn is_packaged(program: &str) -> bool {
+    program.to_ascii_lowercase().contains("\\windowsapps\\")
+}
+
+/// Windows opens many documents with Store apps; these desktop programs can show them instead.
+fn stand_in(file: &Path) -> Result<String> {
+    let found = if has_extension(
+        file,
+        &[
+            "txt", "log", "md", "csv", "json", "xml", "ini", "toml", "yml", "yaml",
+        ],
+    ) {
+        env_dir("SystemRoot").map(|root| root.join("System32\\notepad.exe"))
+    } else if has_extension(
+        file,
+        &[
+            "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg", "pdf", "htm", "html", "mp3", "mp4",
+            "webm",
+        ],
+    ) {
+        installed_browser("chrome").or_else(|| installed_browser("msedge"))
+    } else {
+        None
+    };
+    found
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            anyhow!(
+                "no program on the hidden desktop opens '{}'",
+                file.to_string_lossy()
+            )
+        })
+}
+
 const CHROMIUM_SWITCHES: [&str; 18] = [
     "user-data-dir",
     "new-window",
@@ -281,9 +325,11 @@ pub fn prepare(
     cwd: Option<&str>,
     profile_root: &Path,
     console_window: bool,
+    by_user: bool,
 ) -> Result<Prepared> {
     let mut exe = exe.trim().to_string();
     let mut args = args.to_vec();
+    let mut link_cwd = None;
     if exe.is_empty() {
         return Err(anyhow!("nothing to launch"));
     }
@@ -301,7 +347,31 @@ pub fn prepare(
         ));
     }
 
-    let resolved = resolve_program(&exe, cwd);
+    let mut resolved = resolve_program(&exe, cwd);
+    // Shortcuts and documents become the program they stand for, which is then checked.
+    if let Some(file) = resolved.clone() {
+        if has_extension(&file, &["lnk"]) {
+            let link = crate::shell::read_link(&file)?;
+            let mut all = link.args;
+            all.retain(|a| !a.starts_with("--profile-directory"));
+            all.append(&mut args);
+            args = all;
+            exe = link.target;
+            link_cwd = link.workdir;
+            resolved = resolve_program(&exe, cwd);
+        }
+    }
+    if let Some(file) = resolved.clone() {
+        if !has_extension(&file, &["exe", "com", "cmd", "bat"]) {
+            let program = match crate::shell::associated_program(&file) {
+                Some(program) if !is_packaged(&program) => program,
+                _ => stand_in(&file)?,
+            };
+            args.insert(0, file.to_string_lossy().into_owned());
+            exe = program;
+            resolved = Some(PathBuf::from(&exe));
+        }
+    }
     let stem = resolved
         .as_deref()
         .unwrap_or_else(|| Path::new(&exe))
@@ -326,7 +396,8 @@ pub fn prepare(
         ));
     }
     // The shared viewer would be capturing itself and hang the desktop.
-    if stem == "panefly" && joined.contains("view") && !joined.contains("--standalone") {
+    let opens_viewer = stem == "paneflyw" || stem == "panefly" && joined.contains("view");
+    if opens_viewer && !joined.contains("--standalone") {
         return Err(anyhow!(
             "refused: the viewer belongs on the user's screen; run it there, only when he asks"
         ));
@@ -341,12 +412,9 @@ pub fn prepare(
             "refused: Windows Terminal joins the window on the user's screen; launch cmd or pwsh instead"
         ));
     }
-    if program
-        .to_ascii_lowercase()
-        .contains("\\microsoft\\windowsapps\\")
-    {
+    if is_packaged(&program) {
         return Err(anyhow!(
-            "refused: '{exe}' is a Store app alias, which opens on the user's screen"
+            "refused: '{exe}' is a Store app, which cannot be kept on the hidden desktop"
         ));
     }
 
@@ -408,7 +476,9 @@ pub fn prepare(
     } else if SINGLE_INSTANCE.contains(&stem.as_str()) {
         // Only these are known to start a separate copy for a separate data directory.
         let separable = matches!(stem.as_str(), "code" | "code - insiders" | "cursor");
-        if !(separable && !own_profile_dirs(&mut args, cwd)?.is_empty()) {
+        // The user may start their own app here while it is not running on their screen.
+        let idle = by_user && !crate::shell::process_running(&stem);
+        if !(idle || separable && !own_profile_dirs(&mut args, cwd)?.is_empty()) {
             return Err(anyhow!(
                 "refused: '{stem}' hands new windows to the copy running on the user's screen"
             ));
@@ -441,6 +511,7 @@ pub fn prepare(
         );
     }
     Ok(Prepared {
+        cwd: link_cwd,
         command_line,
         agent_profile,
     })
@@ -643,7 +714,7 @@ mod tests {
 
     fn run(exe: &str, args: &[&str]) -> Result<Prepared> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        prepare(exe, &args, None, &root(), true)
+        prepare(exe, &args, None, &root(), true, false)
     }
 
     #[test]
@@ -702,7 +773,7 @@ mod tests {
             "--remote-debugging-port=9222".to_string(),
         ];
         let cwd = root().to_string_lossy().into_owned();
-        assert!(prepare(chrome, &args, Some(&cwd), &root(), true).is_err());
+        assert!(prepare(chrome, &args, Some(&cwd), &root(), true, false).is_err());
         let share = "--user-data-dir=\\\\localhost\\C$\\x";
         assert!(run(chrome, &[share]).is_err());
         let spaced = run("C:\\nowhere\\firefox.exe", &[" -profile", "C:\\x"]).unwrap();
@@ -727,6 +798,14 @@ mod tests {
     }
 
     #[test]
+    fn store_apps_are_refused_and_documents_get_a_stand_in() {
+        assert!(run("C:\\Program Files\\WindowsApps\\x\\Notepad.exe", &[]).is_err());
+        let text = stand_in(Path::new("C:\\x\\a.TXT")).unwrap();
+        assert!(text.to_ascii_lowercase().ends_with("notepad.exe"));
+        assert!(stand_in(Path::new("C:\\x\\a.unknown")).is_err());
+    }
+
+    #[test]
     fn console_programs_run_in_classic_conhost() {
         let p = run("cmd.exe", &["/c", "echo hi"]).unwrap();
         assert!(p.command_line.to_ascii_lowercase().contains("conhost.exe"));
@@ -735,7 +814,7 @@ mod tests {
             .command_line
             .to_ascii_lowercase()
             .contains("conhost.exe"));
-        let piped = prepare("cmd.exe", &[], None, &root(), false).unwrap();
+        let piped = prepare("cmd.exe", &[], None, &root(), false, false).unwrap();
         assert!(!piped
             .command_line
             .to_ascii_lowercase()

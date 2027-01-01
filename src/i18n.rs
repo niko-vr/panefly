@@ -67,6 +67,85 @@ impl Lang {
         }
     }
 
+    pub fn run_label(self) -> &'static str {
+        match self {
+            Self::En => "Open:",
+            Self::Ru => "Открыть:",
+        }
+    }
+
+    pub fn run_button(self) -> &'static str {
+        match self {
+            Self::En => "Run",
+            Self::Ru => "Запустить",
+        }
+    }
+
+    pub fn pick_file(self) -> &'static str {
+        match self {
+            Self::En => "File…",
+            Self::Ru => "Файл…",
+        }
+    }
+
+    pub fn browser(self) -> &'static str {
+        match self {
+            Self::En => "Browser",
+            Self::Ru => "Браузер",
+        }
+    }
+
+    pub fn opening(self, what: &str) -> String {
+        match self {
+            Self::En => format!("Opening {what}…"),
+            Self::Ru => format!("Открываю {what}…"),
+        }
+    }
+
+    pub fn open_failed(self, why: &str) -> String {
+        match self {
+            Self::En => format!("Not opened: {why}"),
+            Self::Ru => format!("Не открылось: {why}"),
+        }
+    }
+
+    pub fn no_window(self) -> &'static str {
+        match self {
+            Self::En => "No window yet: the program may be slow, windowless, or open elsewhere",
+            Self::Ru => "Окна пока нет: программа долго грузится, без окна или открылась не здесь",
+        }
+    }
+
+    pub fn tray_tip(self, stopped: bool) -> &'static str {
+        match (self, stopped) {
+            (Self::En, false) => "Panefly: agent screen",
+            (Self::En, true) => "Panefly: agents are stopped",
+            (Self::Ru, false) => "Panefly: экран агента",
+            (Self::Ru, true) => "Panefly: агенты остановлены",
+        }
+    }
+
+    pub fn tray_started(self) -> &'static str {
+        match self {
+            Self::En => "An agent started working on the hidden screen. Click to watch.",
+            Self::Ru => "Агент начал работать на скрытом экране. Щёлкните, чтобы посмотреть.",
+        }
+    }
+
+    pub fn tray_open(self) -> &'static str {
+        match self {
+            Self::En => "Show the screen",
+            Self::Ru => "Показать экран",
+        }
+    }
+
+    pub fn tray_close_all(self) -> &'static str {
+        match self {
+            Self::En => "Close everything there",
+            Self::Ru => "Закрыть всё на скрытом экране",
+        }
+    }
+
     pub fn stop_agents(self, stopped: bool) -> &'static str {
         match (self, stopped) {
             (Self::En, false) => "Stop agents",

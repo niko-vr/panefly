@@ -81,8 +81,14 @@ pub fn run(command: &[String]) -> Result<i32> {
         .unwrap_or(DEFAULT_DESKTOP)
         .to_string();
 
-    let prepared =
-        crate::guard::prepare(exe, args, None, &crate::guard::agent_profile_root(), false)?;
+    let prepared = crate::guard::prepare(
+        exe,
+        args,
+        None,
+        &crate::guard::agent_profile_root(),
+        false,
+        false,
+    )?;
     let mut cmd_w = wide(&prepared.command_line);
     let mut desktop_w = wide(&format!("WinSta0\\{desktop}"));
 
