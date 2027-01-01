@@ -1,0 +1,68 @@
+name: packages
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Xvfb
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: Package
+        run: bash scripts/package.sh
+      - name: Start packaged binary
+        run: |
+          tar -tzf dist/panefly-v*-linux-*.tar.gz
+          mkdir -p /tmp/panefly-pkg
+          tar -C /tmp/panefly-pkg -xzf dist/panefly-v*-linux-*.tar.gz
+          /tmp/panefly-pkg/panefly-v*-linux-*/panefly --help
+          xvfb-run -a /tmp/panefly-pkg/panefly-v*-linux-*/panefly doctor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panefly-linux
+          path: dist/panefly-v*-linux-*.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Package
+        run: powershell -File scripts/package.ps1
+      - name: Start packaged binary
+        shell: powershell
+        run: |
+          $zip = Get-ChildItem dist\panefly-v*-windows-x64.zip | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath $env:TEMP\panefly-pkg -Force
+          $exe = Get-ChildItem -Recurse $env:TEMP\panefly-pkg -Filter panefly.exe | Select-Object -First 1
+          & $exe.FullName --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panefly-windows
+          path: dist/panefly-v*-windows-x64.zip
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Package
+        run: bash scripts/package.sh
+      - name: Start packaged binary
+        run: |
+          tar -tzf dist/panefly-v*-macos-*.tar.gz
+          mkdir -p /tmp/panefly-pkg
+          tar -C /tmp/panefly-pkg -xzf dist/panefly-v*-macos-*.tar.gz
+          /tmp/panefly-pkg/panefly-v*-macos-*/panefly --help
+          /tmp/panefly-pkg/panefly-v*-macos-*/Panefly.app/Contents/MacOS/panefly --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panefly-macos
+          path: dist/panefly-v*-macos-*.tar.gz

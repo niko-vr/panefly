@@ -1,10 +1,31 @@
 # panefly
 
-Pure Rust Windows 11 desktop AI agent (no Python, no Electron, no autostart).
+Pure Rust desktop AI agent (no Python, no Electron, no autostart). Windows 11 is the full native build (DXGI, UIA, Parsec VDD, hidden desktop). Linux and Mac ship the same CLI with the closest working backends.
 
 ## Download
 
-Grab `panefly-v0.3.0-windows-x64.zip` from [Releases](https://github.com/niko-vr/panefly/releases) (or build from source with `cargo build --release`). The executable is unsigned, so Windows SmartScreen may warn on first run.
+Ready-made packages (no Rust toolchain needed):
+
+- Windows: `panefly-v0.4.0-windows-x64.zip` — unpack and run `panefly.exe`. Keep `paneflyw.exe` next to it. Unsigned, so SmartScreen may warn.
+- Linux: `panefly-v0.4.0-linux-x64.tar.gz` — unpack and run `./panefly`. Optional `./install.sh` copies binaries to `~/.local/bin`.
+- Mac: `panefly-v0.4.0-macos-*.tar.gz` — unpack and open `Panefly.app`, or run `./panefly`.
+
+Until a GitHub Release is published, download the matching artifact from the pull request checks, or from [Releases](https://github.com/niko-vr/panefly/releases) after it is tagged. Building from source is optional (`cargo build --release`).
+
+## Linux and Mac
+
+What works: `doctor`, `help`, Layer-0 `local`, MCP stdio, config, kill-switch flag file, daemon IPC, screen capture, window listing, mouse/keyboard on the current session, `sandbox` start/launch/capture/stop.
+
+Closest paths and gaps:
+
+- **Parsec VDD** — Windows driver only. `vdd` reports that it is missing.
+- **DXGI Desktop Duplication** — Linux uses X11 `GetImage` (needs `DISPLAY`). Mac uses `screencapture` (needs Screen Recording permission). Wayland portal capture is not wired.
+- **UIA** — Linux/Mac list windows and click by coordinates. AT-SPI and the macOS Accessibility tree are not wired.
+- **Hidden desktop** — Linux starts **Xvfb** when it is installed. Mac has no nested desktop; launches share the user session.
+- **Win32 viewer, floating bar, tray, Guide overlay, desktop `.lnk`** — Windows-only. Linux/Mac `ui` is a terminal prompt; `sandbox view` writes a capture PNG; `shortcut` writes a `.desktop` file or a `.command` file.
+- **SAPI5 / WinMM** — Mac TTS uses `say`. Linux TTS uses `espeak`/`spd-say` when installed. Mic capture uses `arecord` or `ffmpeg`.
+- **Emergency stop keys** — the shared flag file works. Global `Ctrl+Alt+Pause` is Windows-only; on Linux/Mac resume with the flag file or the viewer's stop path.
+- **Input** — Linux uses XTest. Mac uses CGEvent and needs Accessibility permission.
 
 ## Modules (`src/`)
 
@@ -149,7 +170,7 @@ cargo build --release
 - Apps that keep a single running copy can pass a launch to the real screen; the known ones are refused for agents (and for the user while they are running), the list is not complete.
 - What the user opens and signs into on the hidden desktop can be used by agents too.
 
-- Windows 11 only (built directly on Win32 `CreateDesktopW`, DXGI, UIA, `SendInput`).
+- Full Win32 path is Windows 11 (`CreateDesktopW`, DXGI, UIA, `SendInput`). Linux and Mac use the closest backends listed above.
 - Guard main-screen `type` and `hotkey` with an explicit foreground-HWND check (`--expect-hwnd`) before sending input: during early testing, `SetForegroundWindow` failed silently and `SendInput` typed into Discord instead of Notepad.
 - Note: never send global synthetic `Esc` while OpenCode has focus (it aborts the active shell turn).
 - Local offline STT (e.g. bundled ONNX model) and OpenCode V2 TS status plugin remain optional future additions.

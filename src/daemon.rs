@@ -9,8 +9,11 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+#[cfg(windows)]
 use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::display::{enumerate_monitors, probe_vdd};
@@ -32,11 +35,17 @@ struct State {
 /// `idle_exit`: set for a daemon started on demand; it leaves once nothing uses it.
 pub fn run(idle_exit: bool) -> Result<()> {
     // Held until the process exits.
-    let name: Vec<u16> = "Local\\panefly-daemon\0".encode_utf16().collect();
-    let _instance = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }?;
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        return Err(anyhow!("a panefly daemon is already running"));
-    }
+    #[cfg(windows)]
+    let _instance = {
+        let name: Vec<u16> = "Local\\panefly-daemon\0".encode_utf16().collect();
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return Err(anyhow!("a panefly daemon is already running"));
+        }
+        handle
+    };
+    #[cfg(unix)]
+    let _instance = unix_daemon_lock()?;
 
     let ks = KillSwitch::new();
     ks.start_hotkey_listener();
@@ -347,4 +356,29 @@ fn handle(state: &State, val: &Value) -> Value {
         }
         _ => json!({"ok": false, "err": "unknown msg"}),
     }
+}
+
+#[cfg(unix)]
+fn unix_daemon_lock() -> Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let dir = crate::config::app_data_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("daemon.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&path)?;
+    let rc = libc_flock(file.as_raw_fd(), 2 | 4); // LOCK_EX | LOCK_NB
+    if rc != 0 {
+        return Err(anyhow!("a panefly daemon is already running"));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn libc_flock(fd: i32, op: i32) -> i32 {
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    unsafe { flock(fd, op) }
 }

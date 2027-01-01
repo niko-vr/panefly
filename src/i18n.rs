@@ -1,6 +1,7 @@
 //! Minimal EN/RU localization helper shared by the viewer and floating bar.
-//! Picks language from `--lang`, `PANEFLY_LANG`, or `GetUserDefaultUILanguage()`.
+//! Picks language from `--lang`, `PANEFLY_LANG`, or the OS UI language.
 
+#[cfg(windows)]
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,14 +22,39 @@ impl Lang {
                 return l;
             }
         }
-        let lid = unsafe { GetUserDefaultUILanguage() };
-        if (lid & 0x03FF) == 0x19 {
+        if ui_language_is_russian() {
             Self::Ru
         } else {
             Self::En
         }
     }
 
+}
+
+fn ui_language_is_russian() -> bool {
+    #[cfg(windows)]
+    {
+        let lid = unsafe { GetUserDefaultUILanguage() };
+        return (lid & 0x03FF) == 0x19;
+    }
+    #[cfg(not(windows))]
+    {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(v) = std::env::var(key) {
+                let l = v.to_ascii_lowercase();
+                if l.starts_with("ru") {
+                    return true;
+                }
+                if !l.is_empty() && l != "c" && l != "posix" {
+                    return false;
+                }
+            }
+        }
+        false
+    }
+}
+
+impl Lang {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "ru" | "rus" | "russian" => Some(Self::Ru),
