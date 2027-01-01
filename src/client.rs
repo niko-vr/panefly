@@ -5,8 +5,11 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::core::{PCWSTR, PWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::CloseHandle;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     CreateProcessW, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, PROCESS_CREATION_FLAGS,
     PROCESS_INFORMATION, STARTUPINFOW,
@@ -76,6 +79,7 @@ impl Client {
     }
 }
 
+#[cfg(windows)]
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     s.encode_wide().chain([0]).collect()
@@ -87,6 +91,23 @@ fn spawn_daemon() -> Result<()> {
     let exe = std::env::current_exe()?;
     let home = crate::config::app_data_dir();
     std::fs::create_dir_all(&home)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        Command::new(&exe)
+            .args(["daemon", "--idle-exit"])
+            .current_dir(&home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| anyhow!("could not start the panefly daemon: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
     let exe_w = wide(exe.as_os_str());
     let home_w = wide(home.as_os_str());
 
@@ -126,4 +147,5 @@ fn spawn_daemon() -> Result<()> {
     start(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
         .or_else(|_| start(CREATE_NO_WINDOW))
         .map_err(|e| anyhow!("could not start the panefly daemon: {e}"))
+    }
 }

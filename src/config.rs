@@ -153,14 +153,40 @@ pub fn opencode_config_path() -> Option<PathBuf> {
 }
 
 pub fn app_data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(PathBuf::from)
-                .map(|h| h.join("AppData").join("Local"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("panefly")
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .map(|h| h.join("AppData").join("Local"))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        return base.join("panefly");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        return home
+            .join("Library")
+            .join("Application Support")
+            .join("panefly");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            let p = PathBuf::from(xdg);
+            if p.is_absolute() {
+                return p.join("panefly");
+            }
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        home.join(".local").join("share").join("panefly")
+    }
 }

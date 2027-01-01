@@ -1,26 +1,88 @@
-mod bar;
 mod brain;
-mod capture;
 mod client;
 mod config;
 mod daemon;
-mod display;
-mod exec;
-mod guard;
 mod host;
 mod i18n;
-mod input;
 mod ipc;
-mod job;
 mod mcp;
-mod overlay;
 mod router;
 mod safety;
+
+#[cfg(windows)]
+mod bar;
+#[cfg(windows)]
+mod capture;
+#[cfg(windows)]
+mod display;
+#[cfg(windows)]
+mod exec;
+#[cfg(windows)]
+mod guard;
+#[cfg(windows)]
+mod input;
+#[cfg(windows)]
+mod job;
+#[cfg(windows)]
+mod overlay;
+#[cfg(windows)]
 mod sandbox;
+#[cfg(windows)]
 mod shell;
+#[cfg(windows)]
 mod tray;
+#[cfg(windows)]
 mod uia;
+#[cfg(windows)]
 mod viewer;
+#[cfg(windows)]
+mod voice;
+
+#[cfg(target_os = "linux")]
+#[path = "unix/x11.rs"]
+mod x11;
+
+#[cfg(not(windows))]
+#[path = "unix/bar.rs"]
+mod bar;
+#[cfg(not(windows))]
+#[path = "unix/capture.rs"]
+mod capture;
+#[cfg(not(windows))]
+#[path = "unix/display.rs"]
+mod display;
+#[cfg(not(windows))]
+#[path = "unix/exec.rs"]
+mod exec;
+#[cfg(not(windows))]
+#[path = "unix/guard.rs"]
+mod guard;
+#[cfg(not(windows))]
+#[path = "unix/input.rs"]
+mod input;
+#[cfg(not(windows))]
+#[path = "unix/job.rs"]
+mod job;
+#[cfg(not(windows))]
+#[path = "unix/overlay.rs"]
+mod overlay;
+#[cfg(not(windows))]
+#[path = "unix/sandbox.rs"]
+mod sandbox;
+#[cfg(not(windows))]
+#[path = "unix/shell.rs"]
+mod shell;
+#[cfg(not(windows))]
+#[path = "unix/tray.rs"]
+mod tray;
+#[cfg(not(windows))]
+#[path = "unix/uia.rs"]
+mod uia;
+#[cfg(not(windows))]
+#[path = "unix/viewer.rs"]
+mod viewer;
+#[cfg(not(windows))]
+#[path = "unix/voice.rs"]
 mod voice;
 
 use anyhow::{anyhow, Result};
@@ -111,7 +173,7 @@ async fn main() -> Result<()> {
 
 fn print_help() {
     println!(
-        "panefly {} — pure Rust Windows 11 desktop AI agent
+        "panefly {} — pure Rust desktop AI agent (Windows, Linux, Mac)
 
 Usage:
   panefly doctor                              Check Parsec VDD, DPI, monitors, DXGI/GDI, UIA, teambuff (no secrets printed)
@@ -768,12 +830,12 @@ fn cmd_sandbox(args: &[String]) -> Result<()> {
                     i += 1;
                 }
             }
-            let fg_before = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
+            let fg_before = foreground_id();
             let cursor_before = cursor_pos().ok();
 
             let sb = Sandbox::start("PaneflyAgentTest", 1280, 800)?;
             let np = sb.launch(
-                "C:\\Windows\\system32\\notepad.exe".to_string(),
+                sandbox_test_editor(),
                 vec![],
                 None,
                 3000,
@@ -796,7 +858,7 @@ fn cmd_sandbox(args: &[String]) -> Result<()> {
 
             // Launch Calculator alongside Notepad inside the same hidden desktop.
             let calc = sb.launch(
-                "C:\\Windows\\system32\\calc.exe".to_string(),
+                sandbox_test_calc(),
                 vec![],
                 None,
                 3000,
@@ -854,7 +916,7 @@ fn cmd_sandbox(args: &[String]) -> Result<()> {
             let status = sb.status()?;
             let terminated = sb.stop();
 
-            let fg_after = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize };
+            let fg_after = foreground_id();
             let cursor_after = cursor_pos().ok();
 
             println!(
@@ -1029,4 +1091,40 @@ fn cmd_ping() -> Result<()> {
     let resp = Client::connect()?.request(&json!({"t": "ping"}))?;
     println!("{resp}");
     Ok(())
+}
+
+fn foreground_id() -> isize {
+    #[cfg(windows)]
+    {
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize }
+    }
+    #[cfg(not(windows))]
+    {
+        uia::list_foreground_elements(1)
+            .ok()
+            .map(|s| s.hwnd)
+            .unwrap_or(0)
+    }
+}
+
+fn sandbox_test_editor() -> String {
+    #[cfg(windows)]
+    {
+        "C:\\Windows\\system32\\notepad.exe".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        crate::sandbox::test_editor()
+    }
+}
+
+fn sandbox_test_calc() -> String {
+    #[cfg(windows)]
+    {
+        "C:\\Windows\\system32\\calc.exe".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        crate::sandbox::test_calc()
+    }
 }

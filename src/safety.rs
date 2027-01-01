@@ -3,10 +3,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VIRTUAL_KEY, VK_BACK, VK_CANCEL, VK_CONTROL, VK_MENU, VK_PAUSE, VK_SHIFT,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, GetClassNameW, GetMessageW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, IsIconic, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, MSG,
@@ -29,6 +32,7 @@ impl Default for KillSwitch {
     }
 }
 
+#[cfg(windows)]
 const LLKHF_INJECTED_ANY: u32 = 0x10 | 0x02;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +43,7 @@ pub enum Chord {
 
 /// Ctrl+Alt+Pause (or Ctrl+Alt+Backspace, for keyboards without Pause) stops; adding Shift
 /// resumes, and only from a real key press, not one sent by a program.
+#[cfg(windows)]
 pub fn chord(vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool, injected: bool) -> Option<Chord> {
     // Windows reports Pause as Cancel while Ctrl is held.
     if !(ctrl && alt) || ![VK_PAUSE, VK_CANCEL, VK_BACK].contains(&vk) {
@@ -51,6 +56,7 @@ pub fn chord(vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool, injected: bool
     }
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let message = wparam.0 as u32;
     if code >= 0 && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
@@ -137,20 +143,36 @@ impl KillSwitch {
     pub fn start_hotkey_listener(&self) {
         static LISTENER: Once = Once::new();
         LISTENER.call_once(|| {
-            let spawned = std::thread::Builder::new()
-                .name("panefly-stop-keys".to_string())
-                .spawn(|| unsafe {
-                    if let Err(e) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0)
-                    {
-                        eprintln!("emergency stop keys are not available: {e}");
-                        return;
-                    }
-                    // The hook is called from this message loop.
-                    let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-                });
-            if let Err(e) = spawned {
-                eprintln!("emergency stop keys are not available: {e}");
+            #[cfg(windows)]
+            {
+                let spawned = std::thread::Builder::new()
+                    .name("panefly-stop-keys".to_string())
+                    .spawn(|| unsafe {
+                        if let Err(e) =
+                            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0)
+                        {
+                            eprintln!("emergency stop keys are not available: {e}");
+                            return;
+                        }
+                        // The hook is called from this message loop.
+                        let mut msg = MSG::default();
+                        while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                    });
+                if let Err(e) = spawned {
+                    eprintln!("emergency stop keys are not available: {e}");
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                // Closest path: poll the flag file. Global chords need a platform hook
+                // (X11/Wayland or macOS event tap) that is not wired here.
+                let flag = crate::config::app_data_dir().join("stopped");
+                let _ = std::thread::Builder::new()
+                    .name("panefly-stop-keys".to_string())
+                    .spawn(move || loop {
+                        let _ = flag.try_exists();
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                    });
             }
         });
     }
@@ -237,6 +259,13 @@ pub fn find_blackout_rects(
     monitor_right: i32,
     monitor_bottom: i32,
 ) -> Vec<BlackoutRect> {
+    #[cfg(not(windows))]
+    {
+        let _ = (monitor_left, monitor_top, monitor_right, monitor_bottom);
+        return crate::uia::sensitive_window_rects();
+    }
+    #[cfg(windows)]
+    {
     struct Ctx {
         ml: i32,
         mt: i32,
@@ -300,6 +329,7 @@ pub fn find_blackout_rects(
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     ctx.out
+    }
 }
 
 /// Mask known secret shapes so logs/diagnostics never leak keys or tokens.
@@ -383,6 +413,7 @@ mod tests {
         assert!(r.contains("[REDACTED]"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn stop_and_resume_chords() {
         for key in [VK_PAUSE, VK_CANCEL, VK_BACK] {
