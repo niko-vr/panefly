@@ -168,6 +168,41 @@ fn is_console_program(path: &Path) -> bool {
     matches!(read(), Ok(3))
 }
 
+/// The only switches passed to a browser on the agent profile. Anything else could copy the
+/// user's logins out: debugging ports, network logs, extensions, proxies.
+const CHROMIUM_SWITCHES: [&str; 18] = [
+    "user-data-dir",
+    "new-window",
+    "incognito",
+    "inprivate",
+    "app",
+    "window-size",
+    "window-position",
+    "start-maximized",
+    "start-fullscreen",
+    "kiosk",
+    "lang",
+    "mute-audio",
+    "force-device-scale-factor",
+    "disable-gpu",
+    "disable-notifications",
+    "hide-crash-restore-bubble",
+    "no-first-run",
+    "no-default-browser-check",
+];
+
+const FIREFOX_SWITCHES: [&str; 9] = [
+    "profile",
+    "no-remote",
+    "url",
+    "new-window",
+    "new-tab",
+    "private-window",
+    "width",
+    "height",
+    "kiosk",
+];
+
 /// `--name=value`, `-name=value` or `/name=value`, as browsers accept them on Windows.
 fn switch(arg: &str) -> Option<(String, Option<&str>)> {
     let body = arg
@@ -194,8 +229,9 @@ fn within(path: &str, root: &Path) -> bool {
     path == root || path.starts_with(&format!("{root}\\"))
 }
 
-/// A profile directory given by the caller must not be one of the user's own.
-fn check_profile_dir(value: &str, cwd: Option<&str>) -> Result<()> {
+/// A profile directory given by the caller must not be one of the user's own. Returns the
+/// absolute path, which is what the browser then gets.
+fn check_profile_dir(value: &str, cwd: Option<&str>) -> Result<PathBuf> {
     if value.is_empty() {
         return Err(anyhow!("empty profile directory"));
     }
@@ -209,6 +245,7 @@ fn check_profile_dir(value: &str, cwd: Option<&str>) -> Result<()> {
             "profile directory must be an absolute path without '..'"
         ));
     }
+    let p: PathBuf = p.components().collect();
     let path = normalized(&p);
     let local = env_dir("LOCALAPPDATA").unwrap_or_default();
     let live = [
@@ -227,7 +264,7 @@ fn check_profile_dir(value: &str, cwd: Option<&str>) -> Result<()> {
             "refused: '{value}' is where the user's own profiles live; it is never used on the hidden desktop"
         ));
     }
-    Ok(())
+    Ok(p)
 }
 
 /// `console_window`: console programs get their own window on the hidden desktop, as opposed
@@ -317,54 +354,44 @@ pub fn prepare(
     let mut agent_profile = false;
     let chromium = yandex || CHROMIUM.contains(&stem.as_str());
     let firefox = stem == "firefox" || stem == "librewolf";
-    // A debugging port hands every local program the logins kept in the agent profile.
-    let debugging = (chromium || firefox)
-        && args.iter().any(|a| {
-            switch(a.trim()).is_some_and(|(name, _)| {
-                name.starts_with("remote-debugging") || name == "start-debugger-server"
-            })
-        });
-    let own_dir = if chromium {
-        own_profile_dir(&args, cwd)?
+    let own_dirs = if chromium {
+        own_profile_dirs(&mut args, cwd)?
     } else if firefox {
-        let mut own = None;
-        for (i, a) in args.iter().enumerate() {
-            let Some((name, value)) = switch(a.trim()) else {
-                continue;
-            };
-            if name == "p" || name == "profilemanager" {
-                return Err(anyhow!(
-                    "refused: named Firefox profiles belong to the user"
-                ));
-            }
-            if name == "profile" {
-                let value = value
-                    .or_else(|| args.get(i + 1).map(|s| s.as_str()))
-                    .unwrap_or("");
-                check_profile_dir(value, cwd)?;
-                own = Some(value.to_string());
-            }
-        }
-        own
+        firefox_profile_dirs(&mut args, cwd)?
     } else {
-        None
+        Vec::new()
     };
-    let shares_logins = own_dir
-        .as_deref()
-        .is_none_or(|d| within(&normalized(Path::new(d)), profile_root));
-    if debugging && shares_logins {
-        return Err(anyhow!(
-            "refused: no remote debugging on the agent profile, which keeps the user's logins; pass your own --user-data-dir (Firefox: -profile)"
-        ));
+    let shares_logins = own_dirs.is_empty()
+        || own_dirs
+            .iter()
+            .any(|d| within(&normalized(d), profile_root) || within(&normalized(profile_root), d));
+    if (chromium || firefox) && shares_logins {
+        let allowed: &[&str] = if chromium {
+            &CHROMIUM_SWITCHES
+        } else {
+            &FIREFOX_SWITCHES
+        };
+        let refused = args
+            .iter()
+            .map(|a| a.trim())
+            // Chromium takes everything after a bare `--` as pages to open.
+            .take_while(|a| !(chromium && *a == "--"))
+            .find(|a| switch(a).is_some_and(|(name, _)| !allowed.contains(&name.as_str())));
+        if let Some(a) = refused {
+            return Err(anyhow!(
+                "refused: '{a}' is not passed to a browser on the agent profile, which keeps the user's logins; pass only pages, or use your own --user-data-dir (Firefox: -profile)"
+            ));
+        }
     }
-
-    if (chromium || firefox) && own_dir.is_none() {
+    if (chromium || firefox) && own_dirs.is_empty() {
         let dir = profile_root.join(stem.trim_end_matches("_proxy"));
         std::fs::create_dir_all(&dir)?;
         if chromium {
             args.insert(0, format!("--user-data-dir={}", dir.display()));
             args.insert(1, "--no-first-run".to_string());
             args.insert(2, "--no-default-browser-check".to_string());
+            // The browser is ended together with the desktop, which it would report as a crash.
+            args.insert(3, "--hide-crash-restore-bubble".to_string());
         } else {
             args.insert(0, "-no-remote".to_string());
             args.insert(1, "-profile".to_string());
@@ -375,7 +402,7 @@ pub fn prepare(
     } else if SINGLE_INSTANCE.contains(&stem.as_str()) {
         // Only these are known to start a separate copy for a separate data directory.
         let separable = matches!(stem.as_str(), "code" | "code - insiders" | "cursor");
-        if !(separable && own_profile_dir(&args, cwd)?.is_some()) {
+        if !(separable && !own_profile_dirs(&mut args, cwd)?.is_empty()) {
             return Err(anyhow!(
                 "refused: '{stem}' hands new windows to the copy running on the user's screen"
             ));
@@ -413,21 +440,114 @@ pub fn prepare(
     })
 }
 
-/// The `--user-data-dir` given by the caller, once checked to be safe to use.
-fn own_profile_dir(args: &[String], cwd: Option<&str>) -> Result<Option<String>> {
-    let mut own = None;
+/// The `--user-data-dir` switches given by the caller, checked to be safe to use and rewritten
+/// to absolute paths, so the browser cannot read them differently.
+fn own_profile_dirs(args: &mut [String], cwd: Option<&str>) -> Result<Vec<PathBuf>> {
+    let mut own = Vec::new();
     // Browsers ignore switches after a bare `--`.
-    for a in args.iter().map(|a| a.trim()).take_while(|a| *a != "--") {
-        if let Some((name, value)) = switch(a) {
-            if name == "user-data-dir" {
-                let value = value.unwrap_or("");
-                check_profile_dir(value, cwd)?;
-                own = Some(value.to_string());
-            }
-        }
+    for a in args.iter_mut().take_while(|a| a.trim() != "--") {
+        let value = match switch(a.trim()) {
+            Some((name, value)) if name == "user-data-dir" => value.unwrap_or("").to_string(),
+            _ => continue,
+        };
+        let dir = check_profile_dir(&value, cwd)?;
+        *a = format!("--user-data-dir={}", dir.display());
+        own.push(dir);
     }
     Ok(own)
 }
+
+/// The same for Firefox's `-profile`, which may be given once.
+fn firefox_profile_dirs(args: &mut Vec<String>, cwd: Option<&str>) -> Result<Vec<PathBuf>> {
+    let mut own = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let found = switch(args[i].trim()).map(|(name, value)| (name, value.map(str::to_string)));
+        i += 1;
+        let Some((name, value)) = found else {
+            continue;
+        };
+        if name == "p" || name == "profilemanager" {
+            return Err(anyhow!(
+                "refused: named Firefox profiles belong to the user"
+            ));
+        }
+        if name != "profile" {
+            continue;
+        }
+        if !own.is_empty() {
+            return Err(anyhow!("refused: -profile may be given once"));
+        }
+        let inline = value.is_some();
+        let value = value.or_else(|| args.get(i).cloned()).unwrap_or_default();
+        let dir = check_profile_dir(&value, cwd)?;
+        let path = dir.to_string_lossy().into_owned();
+        if inline {
+            args[i - 1] = "-profile".to_string();
+            args.insert(i, path);
+        } else {
+            args[i] = path;
+        }
+        i += 1;
+        own.push(dir);
+    }
+    Ok(own)
+}
+
+/// An absolute path to a program, which is one word even with spaces in it.
+fn is_program_path(word: &str) -> bool {
+    (matches!(word.get(1..3), Some(":\\" | ":/"))
+        || word.starts_with("\\\\")
+        || word.starts_with('%'))
+        && word.ends_with(".exe")
+        && !word.contains(['&', '|', ';', '"'])
+}
+
+fn is_command_position(command: &[String]) -> bool {
+    command
+        .iter()
+        .all(|w| w.starts_with('-') || w.starts_with('/'))
+}
+
+/// Splits shell text into commands and their words, adding to the last command. Quotes keep a
+/// word together; a quoted command line in command position is split as well.
+fn split_commands(text: &str, commands: &mut Vec<Vec<String>>) {
+    fn push(word: &mut String, commands: &mut Vec<Vec<String>>) {
+        if word.is_empty() {
+            return;
+        }
+        let word = std::mem::take(word);
+        let Some(command) = commands.last_mut() else {
+            return;
+        };
+        let nested = is_command_position(command)
+            && !is_program_path(&word)
+            && word.contains([' ', '\t', ';', '&', '|']);
+        command.push(word.clone());
+        if nested {
+            let mut inner = vec![Vec::new()];
+            split_commands(&word, &mut inner);
+            commands.splice(0..0, inner);
+        }
+    }
+    let mut word = String::new();
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if ";&|(){}\n".contains(c) => {
+                push(&mut word, commands);
+                commands.push(Vec::new());
+            }
+            None if c.is_whitespace() || c == ',' => push(&mut word, commands),
+            None => word.push(c),
+        }
+    }
+    push(&mut word, commands);
+}
+
 /// `start chrome`, `Start-Process https://...`, `chrome.exe` as a command. Only what can be
 /// read from the command line: scripts and encoded commands are not inspected.
 fn opens_browser(args: &[String]) -> bool {
@@ -440,29 +560,34 @@ fn opens_browser(args: &[String]) -> bool {
         "invoke-item",
         "explorer",
     ];
-    let line = args.join(" ").to_ascii_lowercase();
+    let mut commands = vec![Vec::new()];
+    for arg in args {
+        let arg = arg.to_ascii_lowercase();
+        match commands.last_mut() {
+            Some(command) if is_program_path(&arg) => command.push(arg),
+            _ => split_commands(&arg, &mut commands),
+        }
+    }
     let browser = |word: &str| {
         let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
         BROWSERS.contains(&name.strip_suffix(".exe").unwrap_or(name))
     };
-    line.split([';', '&', '|', '(', ')', '{', '}', '\n'])
-        .any(|part| {
-            let words: Vec<&str> = part
-                .split([' ', '\t', '"', '\'', ','])
-                .filter(|w| !w.is_empty() && !matches!(*w, "/c" | "/k" | "-c" | "-command"))
-                .skip_while(|w| w.starts_with('-') || w.starts_with('/'))
-                .collect();
-            let Some(first) = words.first() else {
-                return false;
-            };
-            browser(first)
-                || (OPENERS.contains(first)
-                    && words[1..].iter().any(|w| {
-                        browser(w) || w.starts_with("http://") || w.starts_with("https://")
-                    }))
-        })
+    commands.iter().any(|command| {
+        let words: Vec<&str> = command
+            .iter()
+            .map(String::as_str)
+            .skip_while(|w| w.starts_with('-') || w.starts_with('/'))
+            .collect();
+        let Some(first) = words.first() else {
+            return false;
+        };
+        browser(first)
+            || (OPENERS.contains(first)
+                && words[1..]
+                    .iter()
+                    .any(|w| browser(w) || w.starts_with("http://") || w.starts_with("https://")))
+    })
 }
-
 /// The part of `cmd /s /c "..."` that runs a batch file with its arguments.
 fn batch_line(program: &str, args: &[String]) -> Result<String> {
     let mut line = format!("\"{program}\"");
@@ -540,6 +665,31 @@ mod tests {
     }
 
     #[test]
+    fn agent_profile_takes_only_pages_and_window_switches() {
+        let chrome = "C:\\nowhere\\chrome.exe";
+        let page = "https://example.com";
+        assert!(run(chrome, &["--new-window", "--app=https://example.com", page]).is_ok());
+        for bad in [
+            "--log-net-log=C:\\x.json",
+            "--load-extension=C:\\x",
+            "/proxy-server=127.0.0.1:1",
+            "--single-argument",
+        ] {
+            assert!(run(chrome, &[bad]).is_err(), "{bad}");
+        }
+        assert!(run(chrome, &["--load-extension=C:\\x", "--user-data-dir=C:\\x"]).is_ok());
+        // A relative directory that resolves into the agent profile.
+        let args = [
+            "--user-data-dir=chrome".to_string(),
+            "--remote-debugging-port=9222".to_string(),
+        ];
+        let cwd = root().to_string_lossy().into_owned();
+        assert!(prepare(chrome, &args, Some(&cwd), &root(), true).is_err());
+        let two = ["-profile", "C:\\x", "-profile", "C:\\y"];
+        assert!(run("C:\\nowhere\\firefox.exe", &two).is_err());
+    }
+
+    #[test]
     fn handoff_targets_are_refused() {
         for exe in [
             "explorer.exe",
@@ -577,12 +727,31 @@ mod tests {
             &["/c", "start", "\"\"", "chrome"],
             &["/c", "cd . && chrome.exe"],
             &["-NoProfile", "-Command", "Start-Process chrome"],
+            &[
+                "/c",
+                "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+                "https://example.com",
+            ],
+            &[
+                "/c",
+                "\"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe\" https://example.com",
+            ],
+            &[
+                "-Command",
+                "& 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'",
+            ],
+            &[
+                "/c",
+                "start \"\" \"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\"",
+            ],
         ] {
             assert!(run("cmd.exe", args).is_err(), "{args:?} must be refused");
         }
         for args in [
             &["/c", "curl https://example.com"][..],
             &["/c", "npm start"],
+            &["/c", "git", "commit", "-m", "chrome fix"],
+            &["/c", "git commit -m \"chrome fix\""],
             &["/c", "tasklist /fi \"imagename eq chrome.exe\""],
         ] {
             assert!(run("cmd.exe", args).is_ok(), "{args:?} must be allowed");

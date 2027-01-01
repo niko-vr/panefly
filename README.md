@@ -33,13 +33,15 @@ Grab `panefly-v0.2.0-windows-x64.zip` from [Releases](https://github.com/niko-vr
 
 ## Emergency stop
 
-`Ctrl+Alt+Pause` (or `Ctrl+Alt+Backspace`) stops the agents: every process of panefly then refuses launches, clicks, typing and other actions until the user resumes, also after a restart. Resume with the `Allow agents` button in the viewer or `Ctrl+Alt+Shift+Pause` (`Backspace`). No tool or command resumes. The keys work while an MCP server, the daemon, the bar or a viewer is running.
+`Ctrl+Alt+Pause` (or `Ctrl+Alt+Backspace`) stops the agents: every process of panefly then refuses launches, clicks, typing and other actions until the user resumes, also after a restart. Resume with the `Allow agents` button in the viewer or `Ctrl+Alt+Shift+Pause` (`Backspace`). No tool or command resumes. The keys work while an MCP server, the daemon, the bar, a viewer or a panefly command that acts is running; Windows does not pass them on while a program run as administrator has focus.
+
+The stop refuses new actions and cuts typing short. Programs already running keep running; `panefly sandbox stop` ends them.
 
 The stop is a flag file (`%LOCALAPPDATA%\panefly\stopped`): it holds back an agent that uses panefly, not a program that deletes the file.
 
 ## Browser logins
 
-Chrome, Edge and other browsers opened on the hidden desktop use a separate profile in `%LOCALAPPDATA%\panefly\browser-profiles`, never the user's own. Sign in once there (`panefly sandbox view --launch https://example.com`) and agents stay signed in. Agents can read anything that profile can open, so sign in only to accounts they may use.
+Chrome, Edge and other browsers opened on the hidden desktop use a separate profile in `%LOCALAPPDATA%\panefly\browser-profiles`, never the user's own. Sign in once there (`panefly sandbox view --launch https://example.com`) and agents stay signed in. On this profile only pages and a few window switches are accepted: switches for debugging, logging, extensions or proxies are refused, because they could copy the logins out. Agents can read anything that profile can open, so sign in only to accounts they may use.
 
 ## Quick commands
 
@@ -109,9 +111,10 @@ cargo build --release
 
 ## Verified (2027-01-02, v0.2.0, debug build)
 
-- `cargo test` 25/25.
+- `cargo test` 26/26.
 - A cookie and `localStorage` set in the agent profile were still there after `sandbox stop` and a new launch.
 - Chrome on the hidden desktop: typing (Latin and Cyrillic), `Backspace`, `Tab` and `Enter` sent one right after another arrived in order.
+- A stop raised while a long text was being typed cut it off, and a paused viewer switched its button to `Allow agents`.
 - The viewer's `Stop agents` button made `sandbox_launch`, `sandbox_type_text`, `sandbox launch` and `sandbox exec` refuse, and `stop_agent` could not resume.
 - Not checked: the keyboard chords on a real keyboard, the 10-minute idle exit, Firefox and Edge, a long session.
 
@@ -119,6 +122,7 @@ cargo build --release
 
 - The hidden desktop is not a security boundary: programs on it run as the same user with the same files and app data. Only browsers get a separate profile.
 - The browser address bar cannot be typed into on the hidden desktop, and `Ctrl`/`Alt` shortcuts do not reach browser windows. Open pages with `sandbox launch <url>`.
+- Typing into a browser runs at a few hundred characters per second. One call stops after 12 seconds and reports how much it typed.
 - `sandbox stop` ends everything on the hidden desktop, including what other agents opened there.
 - Only the command line of a launch is checked. A script or an encoded command run by a shell can still start a browser with the user's own profile.
 - A console program started by a graphical app or by `start` from a shell that is already on the hidden desktop may still open in Windows Terminal on the real screen.

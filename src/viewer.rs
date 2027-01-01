@@ -139,7 +139,9 @@ impl ViewerBackend for LocalBackend {
     }
 
     fn click_xy(&mut self, x: i32, y: i32, button: &str, clicks: u32) -> Result<()> {
-        let _ = self.sandbox.click_xy(x, y, button, clicks)?;
+        let _ = self
+            .sandbox
+            .acting(true, |s| s.click_xy(x, y, button, clicks))?;
         Ok(())
     }
 
@@ -149,17 +151,19 @@ impl ViewerBackend for LocalBackend {
     }
 
     fn scroll(&mut self, delta_lines: i32, x: i32, y: i32) -> Result<()> {
-        let _ = self.sandbox.scroll(delta_lines, Some(x), Some(y))?;
+        let _ = self
+            .sandbox
+            .acting(true, |s| s.scroll(delta_lines, Some(x), Some(y)))?;
         Ok(())
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
-        let _ = self.sandbox.type_text(text, None)?;
+        let _ = self.sandbox.acting(true, |s| s.type_text(text, None))?;
         Ok(())
     }
 
     fn hotkey(&mut self, combo: &str) -> Result<()> {
-        let _ = self.sandbox.hotkey(combo, None)?;
+        let _ = self.sandbox.acting(true, |s| s.hotkey(combo, None))?;
         Ok(())
     }
 }
@@ -520,6 +524,8 @@ struct ViewerState {
     last_error: Option<String>,
     ui_font: isize,
     ks: KillSwitch,
+    /// The stop state the toolbar shows, which is what a click on its button answers to.
+    shown_stopped: bool,
 }
 
 impl ViewerState {
@@ -565,6 +571,7 @@ impl ViewerState {
             last_error: None,
             ui_font,
             ks: KillSwitch::new(),
+            shown_stopped: false,
         }
     }
 
@@ -675,6 +682,7 @@ impl ViewerState {
         let cw = cw.max(1);
         let ch = ch.max(1);
         let stopped = self.ks.is_stopped();
+        self.shown_stopped = stopped;
         let buttons = layout_toolbar_buttons(cw, self.paused, stopped, self.lang);
         self.buttons = buttons.clone();
         let canvas_rect = if let Some(ref f) = self.frame {
@@ -933,9 +941,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_REFRESH_ID && !state.paused {
-                state.refresh();
-                let _ = InvalidateRect(hwnd, None, false);
+            if wparam.0 == TIMER_REFRESH_ID {
+                if !state.paused {
+                    state.refresh();
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else if state.ks.is_stopped() != state.shown_stopped {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -1001,7 +1013,8 @@ unsafe extern "system" fn wnd_proc(
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                         BtnId::Stop => {
-                            if state.ks.is_stopped() {
+                            // Never resumes unless the button offered it.
+                            if state.shown_stopped {
                                 state.ks.resume();
                             } else {
                                 state.ks.trigger("viewer button");
@@ -1086,10 +1099,10 @@ unsafe extern "system" fn wnd_proc(
             if let Some(combo) = map_vk_to_hotkey(wparam.0 as u16, ctrl) {
                 // Paste means the user's clipboard here, which the hidden desktop cannot reach
                 // by key messages.
-                let sent = match (combo, clipboard_text(hwnd)) {
-                    ("ctrl+v", Some(text)) => state.backend.type_text(&text),
-                    ("ctrl+v", None) => Ok(()),
-                    _ => state.backend.hotkey(combo),
+                let sent = if combo == "ctrl+v" {
+                    clipboard_text(hwnd).map_or(Ok(()), |text| state.backend.type_text(&text))
+                } else {
+                    state.backend.hotkey(combo)
                 };
                 if let Err(e) = sent {
                     state.last_error = Some(e.to_string());
@@ -1185,7 +1198,6 @@ pub fn run_viewer(
             let cwd = std::env::current_dir().ok();
             if let Err(e) = daemon.rpc(json!({
                 "t": "sandbox_launch",
-                "user": true,
                 "exe": exe,
                 "cwd": cwd,
                 "wait_ms": 3000

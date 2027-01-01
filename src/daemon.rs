@@ -286,7 +286,8 @@ fn handle(state: &State, val: &Value) -> Value {
             let button = str_of("button").unwrap_or("left");
             let clicks = uint("clicks").unwrap_or(1) as u32;
             with_desktop(state, |s| {
-                Ok(json!({"ok": true, "window": s.click_xy(x, y, button, clicks)?}))
+                let window = s.acting(by_user, |s| s.click_xy(x, y, button, clicks))?;
+                Ok(json!({"ok": true, "window": window}))
             })
         }
         "sandbox_move_cursor" => with_desktop(state, |s| {
@@ -298,15 +299,18 @@ fn handle(state: &State, val: &Value) -> Value {
             let sx = int("x").map(|v| v as i32);
             let sy = int("y").map(|v| v as i32);
             with_desktop(state, |s| {
-                Ok(json!({"ok": true, "hwnd": s.scroll(delta, sx, sy)?}))
+                let hwnd = s.acting(by_user, |s| s.scroll(delta, sx, sy))?;
+                Ok(json!({"ok": true, "hwnd": hwnd}))
             })
         }
         "sandbox_type_text" => with_desktop(state, |s| {
-            let (h, n) = s.type_text(str_of("text").unwrap_or(""), hwnd)?;
+            let text = str_of("text").unwrap_or("");
+            let (h, n) = s.acting(by_user, |s| s.type_text(text, hwnd))?;
             Ok(json!({"ok": true, "hwnd": h, "chars": n}))
         }),
         "sandbox_hotkey" => with_desktop(state, |s| {
-            let note = s.hotkey(str_of("combo").unwrap_or(""), hwnd)?;
+            let combo = str_of("combo").unwrap_or("");
+            let note = s.acting(by_user, |s| s.hotkey(combo, hwnd))?;
             Ok(json!({"ok": true, "note": note}))
         }),
         "sandbox_stop" => {

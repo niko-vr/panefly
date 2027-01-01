@@ -71,6 +71,14 @@ fn vk_key_event(vk: VIRTUAL_KEY, key_up: bool, extended: bool) -> INPUT {
 /// completely independent of the active keyboard layout (`ЙЦУКЕН` / `QWERTY`).
 pub fn type_unicode(text: &str) -> Result<()> {
     let mut batch: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+    // Checked between chunks, so that a stop cuts a long text short.
+    let stop = crate::safety::KillSwitch::new();
+    let send = |batch: &[INPUT]| {
+        if stop.is_stopped() {
+            return Err(anyhow!(stop.refusal()));
+        }
+        send_inputs(batch)
+    };
     for ch in text.chars() {
         if ch == '\n' {
             batch.push(vk_key_event(VK_RETURN, false, false));
@@ -89,12 +97,12 @@ pub fn type_unicode(text: &str) -> Result<()> {
         }
         // Flush in chunks to avoid hitting SendInput queue limits on long strings.
         if batch.len() >= 120 {
-            send_inputs(&batch)?;
+            send(&batch)?;
             batch.clear();
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    send_inputs(&batch)
+    send(&batch)
 }
 
 /// Map key name to physical Windows Virtual Key code (layout-independent so Ctrl+C / Ctrl+V

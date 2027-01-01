@@ -5,8 +5,10 @@
 //! NEVER calls `SwitchDesktop`, `SendInput`, or `SetCursorPos` on the user's desktop,
 //! so the user's screen, mouse, keyboard, focus, and clipboard are never hijacked.
 
+use crate::safety::KillSwitch;
 use anyhow::{anyhow, Result};
 use serde::Serialize;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -52,6 +54,8 @@ use crate::uia::{
 const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
 const BROWSER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const HOTKEY_SETTLE: Duration = Duration::from_millis(120);
+/// Typing ends before the caller gives up on the reply, so nothing is typed behind its back.
+const TYPING_BUDGET: Duration = Duration::from_secs(12);
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
@@ -184,11 +188,31 @@ enum Req {
 /// Handle to the isolated hidden Win32 desktop owned by a dedicated worker thread.
 pub struct Sandbox {
     desktop_name: String,
-    tx: Option<Sender<Req>>,
+    tx: Option<Sender<(Req, bool)>>,
     worker: Option<JoinHandle<()>>,
     job: Arc<Job>,
     /// One per `sandbox exec` command: it cannot join the desktop job from inside another job.
     exec_jobs: Vec<Job>,
+    /// Set while the user's own input is being forwarded.
+    by_user: Cell<bool>,
+}
+
+/// Answers an agent's action with the stop's refusal; other requests come back.
+fn refuse_action(req: Req, ks: &KillSwitch) -> Option<Req> {
+    fn refuse<T>(reply: Sender<Result<T>>, ks: &KillSwitch) {
+        let _ = reply.send(Err(anyhow!(ks.refusal())));
+    }
+    match req {
+        Req::Launch { reply, .. } => refuse(reply, ks),
+        Req::ClickXy { reply, .. } => refuse(reply, ks),
+        Req::TypeText { reply, .. } => refuse(reply, ks),
+        Req::Hotkey { reply, .. } => refuse(reply, ks),
+        Req::Scroll { reply, .. } => refuse(reply, ks),
+        Req::PressElement { reply, .. } => refuse(reply, ks),
+        Req::SetValue { reply, .. } => refuse(reply, ks),
+        other => return Some(other),
+    }
+    None
 }
 
 /// Only panefly's own desktops: "Default" would be the user's real one.
@@ -216,7 +240,7 @@ impl Sandbox {
         check_desktop_name(&name)?;
         let w = width.clamp(640, 3840);
         let h = height.clamp(480, 2160);
-        let (tx, rx) = mpsc::channel::<Req>();
+        let (tx, rx) = mpsc::channel::<(Req, bool)>();
         let (init_tx, init_rx) = mpsc::channel::<Result<Arc<Job>>>();
         let name_t = name.clone();
         let worker = std::thread::Builder::new()
@@ -232,6 +256,7 @@ impl Sandbox {
                 worker: Some(worker),
                 job,
                 exec_jobs: Vec::new(),
+                by_user: Cell::new(false),
             }),
             Ok(Err(e)) => {
                 let _ = worker.join();
@@ -251,10 +276,18 @@ impl Sandbox {
             .as_ref()
             .ok_or_else(|| anyhow!("sandbox desktop is stopped"))?;
         let (rtx, rrx) = mpsc::channel();
-        tx.send(make(rtx))
+        tx.send((make(rtx), self.by_user.get()))
             .map_err(|_| anyhow!("sandbox worker thread exited"))?;
         rrx.recv_timeout(Duration::from_secs(15))
             .map_err(|_| anyhow!("sandbox operation timed out"))?
+    }
+
+    /// Runs `f` as the user's input or as an agent's. An emergency stop blocks only the latter.
+    pub fn acting<T>(&self, by_user: bool, f: impl FnOnce(&Self) -> T) -> T {
+        self.by_user.set(by_user);
+        let result = f(self);
+        self.by_user.set(false);
+        result
     }
 
     pub fn status(&self) -> Result<SandboxStatus> {
@@ -427,7 +460,7 @@ impl Sandbox {
             return Vec::new();
         };
         let (rtx, rrx) = mpsc::channel();
-        if tx.send(Req::CloseBrowsers(rtx)).is_ok() {
+        if tx.send((Req::CloseBrowsers(rtx), false)).is_ok() {
             let _ = rrx.recv_timeout(BROWSER_CLOSE_TIMEOUT + Duration::from_secs(1));
         }
         // Processes first: a hung window blocks the worker until its process ends.
@@ -437,7 +470,7 @@ impl Sandbox {
         }
         let (rtx, rrx) = mpsc::channel();
         let mut finished = true;
-        if tx.send(Req::Stop(rtx)).is_ok() {
+        if tx.send((Req::Stop(rtx), false)).is_ok() {
             match rrx.recv_timeout(Duration::from_secs(12)) {
                 Ok(Ok(rest)) => terminated.extend(rest),
                 Err(RecvTimeoutError::Timeout) => finished = false,
@@ -773,12 +806,16 @@ fn read_window_text(target: HWND) -> String {
     }
 }
 
-fn send_wm_char_text(target: HWND, text: &str) -> usize {
+fn send_wm_char_text(target: HWND, text: &str, stop: Option<&KillSwitch>) -> usize {
     use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
     let mut count = 0usize;
+    let started = Instant::now();
     unsafe {
         let mut _res = 0usize;
         for ch in text.chars() {
+            if started.elapsed() > TYPING_BUDGET || stop.is_some_and(KillSwitch::is_stopped) {
+                break;
+            }
             if ch == '\n' {
                 let _ = SendMessageTimeoutW(
                     target,
@@ -1111,7 +1148,7 @@ fn sandbox_worker(
     name: String,
     width: u32,
     height: u32,
-    rx: Receiver<Req>,
+    rx: Receiver<(Req, bool)>,
     init_tx: Sender<Result<Arc<Job>>>,
 ) {
     let orig_hdesk = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap_or_default();
@@ -1175,7 +1212,17 @@ fn sandbox_worker(
         job,
     };
 
-    while let Ok(req) = rx.recv() {
+    let ks = KillSwitch::new();
+    while let Ok((req, by_user)) = rx.recv() {
+        // Checked here too: the stop may have come while the request waited its turn.
+        let stop = (!by_user).then_some(&ks);
+        let req = match stop.filter(|ks| ks.is_stopped()) {
+            Some(ks) => match refuse_action(req, ks) {
+                Some(other) => other,
+                None => continue,
+            },
+            None => req,
+        };
         match req {
             Req::Status(reply) => {
                 let wins = enum_sandbox_windows(state.hdesk, state.focused_hwnd);
@@ -1273,8 +1320,18 @@ fn sandbox_worker(
             }
             Req::TypeText { text, hwnd, reply } => match resolve_text_target(&state, hwnd) {
                 Ok(target) => {
-                    let n = send_wm_char_text(target, &text);
-                    let _ = reply.send(Ok((target.0 as isize, n)));
+                    let n = send_wm_char_text(target, &text, stop);
+                    let total = text.chars().count();
+                    let _ = reply.send(match stop.filter(|ks| ks.is_stopped()) {
+                        Some(ks) => Err(anyhow!(
+                            "typing cut off after {n} characters: {}",
+                            ks.refusal()
+                        )),
+                        None if n < total => Err(anyhow!(
+                            "typed only {n} of {total} characters; send the rest in another call"
+                        )),
+                        None => Ok((target.0 as isize, n)),
+                    });
                 }
                 Err(e) => {
                     let _ = reply.send(Err(e));

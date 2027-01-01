@@ -49,7 +49,11 @@ async fn main() -> Result<()> {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("doctor");
 
     // Commands that act on the screen obey the emergency stop too.
-    let acts = matches!(cmd, "press" | "type" | "hotkey")
+    let has = |i: usize, word: &str| args.get(i).is_some_and(|a| a == word);
+    let acts = matches!(cmd, "press" | "type" | "hotkey" | "guide")
+        || (cmd == "vdd" && has(1, "test-add"))
+        || (cmd == "sandbox"
+            && (has(1, "test") || (has(1, "view") && args.iter().any(|a| a == "--launch"))))
         || (cmd == "local"
             && !matches!(
                 parse_local_command(&args[1..].join(" ")),
@@ -58,6 +62,10 @@ async fn main() -> Result<()> {
     let ks = KillSwitch::new();
     if acts && ks.is_stopped() {
         return Err(anyhow!(ks.refusal()));
+    }
+    // A one-shot command may be the only panefly running: it watches for the stop keys itself.
+    if acts || cmd == "run" {
+        ks.start_hotkey_listener();
     }
 
     match cmd {

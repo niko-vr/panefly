@@ -18,9 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[derive(Clone)]
 pub struct KillSwitch {
     flag: Arc<PathBuf>,
-    /// Used when the flag file cannot be written.
-    local: Arc<AtomicBool>,
 }
+
+/// Holds the stop in this process when the flag file cannot be written.
+static UNSAVED_STOP: AtomicBool = AtomicBool::new(false);
 
 impl Default for KillSwitch {
     fn default() -> Self {
@@ -79,13 +80,12 @@ impl KillSwitch {
     pub fn at(flag: PathBuf) -> Self {
         Self {
             flag: Arc::new(flag),
-            local: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn is_stopped(&self) -> bool {
         // An unreadable flag counts as stopped.
-        self.local.load(Ordering::Acquire) || self.flag.try_exists().unwrap_or(true)
+        UNSAVED_STOP.load(Ordering::Acquire) || self.flag.try_exists().unwrap_or(true)
     }
 
     pub fn trigger(&self, source: &str) {
@@ -97,14 +97,14 @@ impl KillSwitch {
             let _ = std::fs::create_dir_all(dir);
         }
         if std::fs::write(self.flag.as_ref(), format!("{source}\n{now}")).is_err() {
-            self.local.store(true, Ordering::Release);
+            UNSAVED_STOP.store(true, Ordering::Release);
         }
     }
 
     /// For the user's own controls only; no tool or command offers it.
     pub fn resume(&self) {
         let _ = std::fs::remove_file(self.flag.as_ref());
-        self.local.store(false, Ordering::Release);
+        UNSAVED_STOP.store(false, Ordering::Release);
     }
 
     /// What stopped it and how long ago.
