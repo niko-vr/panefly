@@ -12,8 +12,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Xvfb
-        run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: Install Xvfb and XCB
+        run: sudo apt-get update && sudo apt-get install -y xvfb libxcb1-dev libx11-dev
       - name: Package
         run: bash scripts/package.sh
       - name: Start packaged binary
@@ -42,6 +42,8 @@ jobs:
           Expand-Archive $zip.FullName -DestinationPath $env:TEMP\panefly-pkg -Force
           $exe = Get-ChildItem -Recurse $env:TEMP\panefly-pkg -Filter panefly.exe | Select-Object -First 1
           & $exe.FullName --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe.FullName doctor
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
