@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::ptr;
 use std::time::{Duration, Instant};
-use windows::core::{BSTR, GUID, Interface, PCWSTR, VARIANT};
+use windows::core::{Interface, BSTR, GUID, PCWSTR, VARIANT};
 use windows::Win32::System::Com::{
     CLSIDFromProgID, CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT,
@@ -48,7 +48,12 @@ impl SttConfig {
         let url = std::env::var("PANEFLY_STT_URL")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("{}/audio/transcriptions", cfg.base_url.trim_end_matches('/')));
+            .unwrap_or_else(|| {
+                format!(
+                    "{}/audio/transcriptions",
+                    cfg.base_url.trim_end_matches('/')
+                )
+            });
         let model = std::env::var("PANEFLY_STT_MODEL")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -203,7 +208,11 @@ fn extract_dispatch(v: &VARIANT) -> Option<IDispatch> {
     })
 }
 
-unsafe fn invoke_method(disp: &IDispatch, name: &str, mut args_rev: Vec<VARIANT>) -> Result<VARIANT> {
+unsafe fn invoke_method(
+    disp: &IDispatch,
+    name: &str,
+    mut args_rev: Vec<VARIANT>,
+) -> Result<VARIANT> {
     let id = disp_id(disp, name)?;
     let dp = DISPPARAMS {
         rgvarg: if args_rev.is_empty() {
@@ -352,7 +361,11 @@ pub fn speak_to_wav(text: &str, out_path: &Path) -> Result<u64> {
             ],
         )?;
 
-        put_prop_ref(&voice, "AudioOutputStream", make_var_dispatch(stream.clone()))?;
+        put_prop_ref(
+            &voice,
+            "AudioOutputStream",
+            make_var_dispatch(stream.clone()),
+        )?;
         let _res = invoke_method(&voice, "Speak", vec![make_var_i4(0), make_var_bstr(text)])?;
         let _close_res = invoke_method(&stream, "Close", vec![])?;
     }
@@ -461,7 +474,9 @@ pub fn record_mic_pcm16(duration: Duration) -> Result<Vec<i16>> {
         return Err(anyhow!("no microphone input devices found"));
     }
     let sample_rate = 16_000u32;
-    let total_samples = (sample_rate as f64 * duration.as_secs_f64()).round().max(1600.0) as usize;
+    let total_samples = (sample_rate as f64 * duration.as_secs_f64())
+        .round()
+        .max(1600.0) as usize;
     let mut pcm_bytes = vec![0u8; total_samples * 2];
 
     let fmt = WaveFormatEx {
@@ -532,11 +547,15 @@ pub fn record_mic_pcm16(duration: Duration) -> Result<Vec<i16>> {
 }
 
 /// Upload a WAV buffer to an OpenAI-compatible `/v1/audio/transcriptions` endpoint.
-pub async fn transcribe_wav(cfg: &Config, wav_bytes: &[u8], language: Option<&str>) -> Result<String> {
+pub async fn transcribe_wav(
+    cfg: &Config,
+    wav_bytes: &[u8],
+    language: Option<&str>,
+) -> Result<String> {
     let stt = SttConfig::load(cfg);
-    let key = stt
-        .api_key()
-        .ok_or_else(|| anyhow!("STT API key missing (set PANEFLY_STT_API_KEY or OPENAI_API_KEY)"))?;
+    let key = stt.api_key().ok_or_else(|| {
+        anyhow!("STT API key missing (set PANEFLY_STT_API_KEY or OPENAI_API_KEY)")
+    })?;
 
     let boundary = "----PaneflyBoundary7MA4YWxkTrZu0gW";
     let mut body = Vec::with_capacity(wav_bytes.len() + 512);
@@ -588,8 +607,8 @@ pub async fn transcribe_wav(cfg: &Config, wav_bytes: &[u8], language: Option<&st
             redact_secrets(&text.chars().take(200).collect::<String>())
         ));
     }
-    let val: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| anyhow!("STT bad JSON: {e}"))?;
+    let val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| anyhow!("STT bad JSON: {e}"))?;
     let transcript = val
         .get("text")
         .and_then(|v| v.as_str())

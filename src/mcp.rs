@@ -18,8 +18,8 @@ use crate::router::{parse_local_command, LocalAction};
 use crate::safety::{redact_secrets, requires_human_confirm, KillSwitch};
 use crate::sandbox::Sandbox;
 use crate::uia::{
-    format_elements_compact, invoke_element_by_id, invoke_element_by_name,
-    list_elements_for_hwnd, list_foreground_elements, set_element_value,
+    format_elements_compact, invoke_element_by_id, invoke_element_by_name, list_elements_for_hwnd,
+    list_foreground_elements, set_element_value,
 };
 
 pub async fn run_stdio_mcp() -> Result<()> {
@@ -475,9 +475,19 @@ async fn handle_tool(
             }
         }
         "screen_capture" => {
-            let idx = args.get("monitor_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let mw = args.get("max_width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
-            let q = args.get("quality").and_then(|v| v.as_u64()).unwrap_or(75).clamp(20, 95) as u8;
+            let idx = args
+                .get("monitor_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let mw = args
+                .get("max_width")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1280) as u32;
+            let q = args
+                .get("quality")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(75)
+                .clamp(20, 95) as u8;
             match capture_once(idx) {
                 Ok(frame) => match frame.encode_jpeg(q, Some(mw)) {
                     Ok((jpg, w, h)) => {
@@ -575,7 +585,10 @@ async fn handle_tool(
             }
             let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let btn = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+            let btn = args
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left");
             let clicks = args.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
             let restore = args
                 .get("restore_cursor")
@@ -610,7 +623,10 @@ async fn handle_tool(
             if ks.is_stopped() {
                 return text_err("stopped by kill-switch".to_string());
             }
-            let delta = args.get("delta_lines").and_then(|v| v.as_i64()).unwrap_or(-5) as i32;
+            let delta = args
+                .get("delta_lines")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-5) as i32;
             match scroll(delta) {
                 Ok(()) => text_ok(format!("scrolled {delta}")),
                 Err(e) => text_err(format!("scroll error: {e}")),
@@ -651,22 +667,30 @@ async fn handle_tool(
                     Err(e) => text_err(e.to_string()),
                 },
                 Some(LocalAction::PressById { id }) => {
-                    let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
-                    let target = match hwnd.or_else(|| list_foreground_elements(1).ok().map(|s| s.hwnd)) {
-                        Some(h) => h,
-                        None => return text_err("no target window".to_string()),
-                    };
+                    let hwnd = args
+                        .get("hwnd")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as isize);
+                    let target =
+                        match hwnd.or_else(|| list_foreground_elements(1).ok().map(|s| s.hwnd)) {
+                            Some(h) => h,
+                            None => return text_err("no target window".to_string()),
+                        };
                     match invoke_element_by_id(target, id, 120) {
                         Ok(el) => text_ok(format!("pressed #{} {}", el.id, el.name)),
                         Err(e) => text_err(e.to_string()),
                     }
                 }
                 Some(LocalAction::PressByName { name }) => {
-                    let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
-                    let target = match hwnd.or_else(|| list_foreground_elements(1).ok().map(|s| s.hwnd)) {
-                        Some(h) => h,
-                        None => return text_err("no target window".to_string()),
-                    };
+                    let hwnd = args
+                        .get("hwnd")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as isize);
+                    let target =
+                        match hwnd.or_else(|| list_foreground_elements(1).ok().map(|s| s.hwnd)) {
+                            Some(h) => h,
+                            None => return text_err("no target window".to_string()),
+                        };
                     match invoke_element_by_name(target, &name, 120) {
                         Ok(el) => text_ok(format!("pressed #{} {}", el.id, el.name)),
                         Err(e) => text_err(e.to_string()),
@@ -677,8 +701,14 @@ async fn handle_tool(
         }
         "run_task" => {
             let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("");
-            let idx = args.get("monitor_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let guide_only = args.get("guide_only").and_then(|v| v.as_bool()).unwrap_or(true);
+            let idx = args
+                .get("monitor_index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let guide_only = args
+                .get("guide_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let model_override = args.get("model").and_then(|v| v.as_str());
 
             let frame = match capture_once(idx) {
@@ -719,13 +749,21 @@ async fn handle_tool(
             }
         }
         "sandbox_start" => {
-            let dname = args.get("name").and_then(|v| v.as_str()).unwrap_or("PaneflyAgent");
+            let dname = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("PaneflyAgent");
             let w = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
             let h = args.get("height").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
             let mut g = sandbox.lock().unwrap();
             if let Some(sb) = g.as_ref() {
                 match sb.status() {
-                    Ok(st) => text_ok(serde_json::to_string_pretty(&json!({"already_running": true, "status": st})).unwrap_or_default()),
+                    Ok(st) => text_ok(
+                        serde_json::to_string_pretty(
+                            &json!({"already_running": true, "status": st}),
+                        )
+                        .unwrap_or_default(),
+                    ),
                     Err(e) => text_err(e.to_string()),
                 }
             } else {
@@ -733,7 +771,10 @@ async fn handle_tool(
                     Ok(sb) => {
                         let st = sb.status().ok();
                         *g = Some(sb);
-                        text_ok(serde_json::to_string_pretty(&json!({"started": true, "status": st})).unwrap_or_default())
+                        text_ok(
+                            serde_json::to_string_pretty(&json!({"started": true, "status": st}))
+                                .unwrap_or_default(),
+                        )
                     }
                     Err(e) => text_err(format!("sandbox_start failed: {e}")),
                 }
@@ -750,13 +791,24 @@ async fn handle_tool(
             }
         }
         "sandbox_launch" => {
-            let exe = args.get("exe").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let exe = args
+                .get("exe")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let argv: Vec<String> = args
                 .get("args")
                 .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
                 .unwrap_or_default();
-            let cwd = args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let cwd = args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(2500);
             let g = sandbox.lock().unwrap();
             match g.as_ref() {
@@ -778,8 +830,15 @@ async fn handle_tool(
             }
         }
         "sandbox_capture" => {
-            let mw = args.get("max_width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
-            let q = args.get("quality").and_then(|v| v.as_u64()).unwrap_or(78).clamp(20, 95) as u8;
+            let mw = args
+                .get("max_width")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1280) as u32;
+            let q = args
+                .get("quality")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(78)
+                .clamp(20, 95) as u8;
             let g = sandbox.lock().unwrap();
             match g.as_ref() {
                 Some(sb) => match sb.capture() {
@@ -812,7 +871,10 @@ async fn handle_tool(
             }
         }
         "sandbox_elements" => {
-            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
+            let hwnd = args
+                .get("hwnd")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as isize);
             let max_items = args.get("max_items").and_then(|v| v.as_u64()).unwrap_or(80) as usize;
             let g = sandbox.lock().unwrap();
             match g.as_ref() {
@@ -836,13 +898,22 @@ async fn handle_tool(
             if ks.is_stopped() {
                 return text_err("stopped by kill-switch".to_string());
             }
-            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
+            let hwnd = args
+                .get("hwnd")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as isize);
             let id = args.get("id").and_then(|v| v.as_u64()).map(|v| v as usize);
-            let nm = args.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let nm = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let g = sandbox.lock().unwrap();
             match g.as_ref() {
                 Some(sb) => match sb.press_element(hwnd, id, nm) {
-                    Ok((el, backend)) => text_ok(serde_json::to_string(&json!({"backend": backend, "element": el})).unwrap_or_default()),
+                    Ok((el, backend)) => text_ok(
+                        serde_json::to_string(&json!({"backend": backend, "element": el}))
+                            .unwrap_or_default(),
+                    ),
                     Err(e) => text_err(e.to_string()),
                 },
                 None => text_err("sandbox not started".to_string()),
@@ -854,7 +925,10 @@ async fn handle_tool(
             }
             let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let btn = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+            let btn = args
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left");
             let clicks = args.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
             let g = sandbox.lock().unwrap();
             match g.as_ref() {
@@ -871,7 +945,10 @@ async fn handle_tool(
             let g = sandbox.lock().unwrap();
             match g.as_ref() {
                 Some(sb) => match sb.move_cursor(x, y) {
-                    Ok((cx, cy)) => text_ok(format!("sandbox cursor moved to ({cx},{cy}) on {}", sb.desktop_name())),
+                    Ok((cx, cy)) => text_ok(format!(
+                        "sandbox cursor moved to ({cx},{cy}) on {}",
+                        sb.desktop_name()
+                    )),
                     Err(e) => text_err(e.to_string()),
                 },
                 None => text_err("sandbox not started".to_string()),
@@ -881,7 +958,10 @@ async fn handle_tool(
             if ks.is_stopped() {
                 return text_err("stopped by kill-switch".to_string());
             }
-            let delta = args.get("delta_lines").and_then(|v| v.as_i64()).unwrap_or(-5) as i32;
+            let delta = args
+                .get("delta_lines")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-5) as i32;
             let x = args.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
             let y = args.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
             let g = sandbox.lock().unwrap();
@@ -897,7 +977,10 @@ async fn handle_tool(
             if ks.is_stopped() {
                 return text_err("stopped by kill-switch".to_string());
             }
-            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
+            let hwnd = args
+                .get("hwnd")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as isize);
             let id = args.get("id").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             if let Some(reason) = requires_human_confirm(text) {
@@ -906,7 +989,10 @@ async fn handle_tool(
             let g = sandbox.lock().unwrap();
             match g.as_ref() {
                 Some(sb) => match sb.set_value(hwnd, id, text) {
-                    Ok((el, backend)) => text_ok(serde_json::to_string(&json!({"backend": backend, "element": el})).unwrap_or_default()),
+                    Ok((el, backend)) => text_ok(
+                        serde_json::to_string(&json!({"backend": backend, "element": el}))
+                            .unwrap_or_default(),
+                    ),
                     Err(e) => text_err(e.to_string()),
                 },
                 None => text_err("sandbox not started".to_string()),
@@ -917,7 +1003,10 @@ async fn handle_tool(
                 return text_err("stopped by kill-switch".to_string());
             }
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
+            let hwnd = args
+                .get("hwnd")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as isize);
             let g = sandbox.lock().unwrap();
             match g.as_ref() {
                 Some(sb) => match sb.type_text(text, hwnd) {
@@ -932,7 +1021,10 @@ async fn handle_tool(
                 return text_err("stopped by kill-switch".to_string());
             }
             let combo = args.get("combo").and_then(|v| v.as_str()).unwrap_or("");
-            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
+            let hwnd = args
+                .get("hwnd")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as isize);
             let g = sandbox.lock().unwrap();
             match g.as_ref() {
                 Some(sb) => match sb.hotkey(combo, hwnd) {
@@ -943,11 +1035,17 @@ async fn handle_tool(
             }
         }
         "sandbox_read_text" => {
-            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
+            let hwnd = args
+                .get("hwnd")
+                .and_then(|v| v.as_i64())
+                .map(|v| v as isize);
             let g = sandbox.lock().unwrap();
             match g.as_ref() {
                 Some(sb) => match sb.read_text(hwnd) {
-                    Ok((target, txt)) => text_ok(serde_json::to_string(&json!({"hwnd": target, "text": txt})).unwrap_or_default()),
+                    Ok((target, txt)) => text_ok(
+                        serde_json::to_string(&json!({"hwnd": target, "text": txt}))
+                            .unwrap_or_default(),
+                    ),
                     Err(e) => text_err(e.to_string()),
                 },
                 None => text_err("sandbox not started".to_string()),
@@ -969,7 +1067,10 @@ async fn handle_tool(
         "sandbox_stop" => {
             let mut g = sandbox.lock().unwrap();
             let pids = g.take().map(|s| s.stop()).unwrap_or_default();
-            text_ok(serde_json::to_string(&json!({"stopped": true, "terminated_pids": pids})).unwrap_or_default())
+            text_ok(
+                serde_json::to_string(&json!({"stopped": true, "terminated_pids": pids}))
+                    .unwrap_or_default(),
+            )
         }
         _ => text_err(format!("unknown tool: {name}")),
     }

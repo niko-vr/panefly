@@ -26,9 +26,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10,
-    VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT,
-    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11,
+    VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -231,13 +231,19 @@ impl ViewerBackend for DaemonBackend {
             rgb: img.into_raw(),
             cursor_x: resp.get("cursor_x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
             cursor_y: resp.get("cursor_y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-            window_count: resp.get("window_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            window_count: resp
+                .get("window_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
             desktop_name: resp
                 .get("desktop_name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("PaneflyAgent")
                 .to_string(),
-            capture_ms: resp.get("capture_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            capture_ms: resp
+                .get("capture_ms")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
         })
     }
 
@@ -323,10 +329,7 @@ pub fn client_to_sandbox(
     let ry = (py - rect.y) as f64 / rect.h as f64;
     let sx = (rx * src_w as f64).floor() as i32;
     let sy = (ry * src_h as f64).floor() as i32;
-    Some((
-        sx.clamp(0, src_w as i32 - 1),
-        sy.clamp(0, src_h as i32 - 1),
-    ))
+    Some((sx.clamp(0, src_w as i32 - 1), sy.clamp(0, src_h as i32 - 1)))
 }
 
 pub fn layout_toolbar_buttons(client_w: i32, paused: bool, lang: Lang) -> Vec<ToolbarButton> {
@@ -358,7 +361,16 @@ pub fn layout_toolbar_buttons(client_w: i32, paused: bool, lang: Lang) -> Vec<To
     out
 }
 
-fn fill_rect_bgra(buf: &mut [u8], cw: i32, ch: i32, x0: i32, y0: i32, w: i32, h: i32, bgr: [u8; 3]) {
+fn fill_rect_bgra(
+    buf: &mut [u8],
+    cw: i32,
+    ch: i32,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    bgr: [u8; 3],
+) {
     let sx = x0.max(0);
     let sy = y0.max(0);
     let ex = (x0 + w).min(cw);
@@ -643,7 +655,13 @@ impl ViewerState {
     /// Render the complete viewer frame (toolbar, buttons, text, letterboxed sandbox canvas)
     /// into a fresh top-down 32-bit BGRA DIB and blit it to `hdc_target`.
     /// Returns the raw BGRA bytes when `return_bgra` is true (used by headless smoke check).
-    fn render(&mut self, hdc_target: windows::Win32::Graphics::Gdi::HDC, cw: i32, ch: i32, return_bgra: bool) -> Option<Vec<u8>> {
+    fn render(
+        &mut self,
+        hdc_target: windows::Win32::Graphics::Gdi::HDC,
+        cw: i32,
+        ch: i32,
+        return_bgra: bool,
+    ) -> Option<Vec<u8>> {
         let cw = cw.max(1);
         let ch = ch.max(1);
         let buttons = layout_toolbar_buttons(cw, self.paused, self.lang);
@@ -742,12 +760,7 @@ impl ViewerState {
             SetBkMode(hdc_mem, TRANSPARENT);
             SetTextColor(hdc_mem, COLORREF(0x00F0EAE6)); // soft off-white
 
-            let text_right = buttons
-                .iter()
-                .map(|b| b.x)
-                .min()
-                .unwrap_or(cw - 12)
-                - 12;
+            let text_right = buttons.iter().map(|b| b.x).min().unwrap_or(cw - 12) - 12;
             let mut status_rc = RECT {
                 left: 28,
                 top: 0,
@@ -863,7 +876,12 @@ fn map_vk_to_hotkey(vk: u16, ctrl: bool) -> Option<&'static str> {
     }
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewerState;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -924,7 +942,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     match btn.id {
                         BtnId::LangToggle => {
                             state.lang = state.lang.toggle();
-                            let t = wide_nul(&state.lang.viewer_title(state.backend.source_label()));
+                            let t =
+                                wide_nul(&state.lang.viewer_title(state.backend.source_label()));
                             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
                                 hwnd,
                                 PCWSTR(t.as_ptr()),
@@ -1261,7 +1280,10 @@ mod tests {
         assert_eq!(en[1].label, "Snapshot");
         assert_eq!(en[2].label, "Refresh");
         assert_eq!(en[3].label, "Pause");
-        assert_eq!(layout_toolbar_buttons(1024, true, Lang::En)[3].label, "Resume");
+        assert_eq!(
+            layout_toolbar_buttons(1024, true, Lang::En)[3].label,
+            "Resume"
+        );
     }
 
     #[test]

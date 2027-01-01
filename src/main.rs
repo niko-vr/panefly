@@ -302,15 +302,22 @@ async fn cmd_daemon() -> Result<()> {
                         ks_c.reset();
                         json!({"ok": true, "stopped": false})
                     }
-                    "monitors" => json!({"ok": true, "monitors": enumerate_monitors(), "vdd": probe_vdd()}),
+                    "monitors" => {
+                        json!({"ok": true, "monitors": enumerate_monitors(), "vdd": probe_vdd()})
+                    }
                     "sandbox_start" => {
-                        let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("PaneflyAgent");
+                        let name = val
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("PaneflyAgent");
                         let w = val.get("width").and_then(|v| v.as_u64()).unwrap_or(1280) as u32;
                         let h = val.get("height").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
                         let mut guard = sb_c.lock().unwrap();
                         if guard.is_some() {
                             match guard.as_ref().unwrap().status() {
-                                Ok(st) => json!({"ok": true, "already_running": true, "status": st}),
+                                Ok(st) => {
+                                    json!({"ok": true, "already_running": true, "status": st})
+                                }
                                 Err(e) => json!({"ok": false, "err": e.to_string()}),
                             }
                         } else {
@@ -345,7 +352,11 @@ async fn cmd_daemon() -> Result<()> {
                         }
                     }
                     "sandbox_launch" => {
-                        let exe = val.get("exe").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let exe = val
+                            .get("exe")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         let args: Vec<String> = val
                             .get("args")
                             .and_then(|v| v.as_array())
@@ -355,7 +366,10 @@ async fn cmd_daemon() -> Result<()> {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let cwd = val.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
+                        let cwd = val
+                            .get("cwd")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
                         let wait_ms = val.get("wait_ms").and_then(|v| v.as_u64()).unwrap_or(2500);
                         let guard = sb_c.lock().unwrap();
                         match guard.as_ref() {
@@ -385,7 +399,11 @@ async fn cmd_daemon() -> Result<()> {
                                                 .and_then(|b| Ok(std::fs::write(p, b)?))
                                         };
                                         if let Err(e) = save_res {
-                                            let _ = writeln!(writer, "{}", json!({"ok": false, "err": e.to_string()}));
+                                            let _ = writeln!(
+                                                writer,
+                                                "{}",
+                                                json!({"ok": false, "err": e.to_string()})
+                                            );
                                             let _ = writer.flush();
                                             continue;
                                         }
@@ -421,7 +439,9 @@ async fn cmd_daemon() -> Result<()> {
                                     }),
                                     Err(e) => json!({"ok": false, "err": e.to_string()}),
                                 },
-                                (Err(e), _) | (_, Err(e)) => json!({"ok": false, "err": e.to_string()}),
+                                (Err(e), _) | (_, Err(e)) => {
+                                    json!({"ok": false, "err": e.to_string()})
+                                }
                             },
                             None => json!({"ok": false, "err": "sandbox not started"}),
                         }
@@ -453,7 +473,10 @@ async fn cmd_daemon() -> Result<()> {
                         }
                     }
                     "sandbox_scroll" => {
-                        let delta = val.get("delta_lines").and_then(|v| v.as_i64()).unwrap_or(-3) as i32;
+                        let delta = val
+                            .get("delta_lines")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(-3) as i32;
                         let x = val.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
                         let y = val.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
                         let guard = sb_c.lock().unwrap();
@@ -750,7 +773,9 @@ fn cmd_type(args: &[String]) -> Result<()> {
 }
 
 fn cmd_hotkey(args: &[String]) -> Result<()> {
-    let combo = args.first().ok_or_else(|| anyhow!("missing hotkey combo"))?;
+    let combo = args
+        .first()
+        .ok_or_else(|| anyhow!("missing hotkey combo"))?;
     hotkey(combo)?;
     println!("sent hotkey {combo}");
     Ok(())
@@ -876,7 +901,9 @@ async fn cmd_run(args: &[String]) -> Result<()> {
                 eprintln!("[+{elapsed:.0}ms] stream cmd: {cmd:?}");
                 if !guide_only {
                     if let Some(reason) = requires_human_confirm(&format!("{cmd:?}")) {
-                        eprintln!("[safety] blocked action pending human confirm ({reason}): {cmd:?}");
+                        eprintln!(
+                            "[safety] blocked action pending human confirm ({reason}): {cmd:?}"
+                        );
                         return;
                     }
                     match cmd {
@@ -892,7 +919,8 @@ async fn cmd_run(args: &[String]) -> Result<()> {
                             clicks,
                         } => {
                             let sx = ((*x as f64) * (frame.width as f64 / w as f64)).round() as i32;
-                            let sy = ((*y as f64) * (frame.height as f64 / h as f64)).round() as i32;
+                            let sy =
+                                ((*y as f64) * (frame.height as f64 / h as f64)).round() as i32;
                             let _ = click_xy(sx, sy, button, *clicks, true);
                         }
                         ActionCmd::Type { text } => {

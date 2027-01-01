@@ -31,11 +31,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
-    SendMessageW, SetWindowPos, BM_CLICK, HWND_TOP, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_SHOWNORMAL, WM_CHAR, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTEXT,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageW,
+    SetWindowPos, BM_CLICK, HWND_TOP, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
+    WM_CHAR, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETTEXT,
 };
 
 use crate::capture::{fast_frame_hash, CaptureMeta, RawFrame};
@@ -309,7 +309,11 @@ impl Sandbox {
         self.send(|reply| Req::ReadText { hwnd, reply })
     }
 
-    pub fn elements(&self, hwnd: Option<isize>, max_items: usize) -> Result<(WindowSnapshot, String)> {
+    pub fn elements(
+        &self,
+        hwnd: Option<isize>,
+        max_items: usize,
+    ) -> Result<(WindowSnapshot, String)> {
         self.send(|reply| Req::Elements {
             hwnd,
             max_items,
@@ -331,7 +335,12 @@ impl Sandbox {
         })
     }
 
-    pub fn set_value(&self, hwnd: Option<isize>, id: usize, text: &str) -> Result<(UiElement, String)> {
+    pub fn set_value(
+        &self,
+        hwnd: Option<isize>,
+        id: usize,
+        text: &str,
+    ) -> Result<(UiElement, String)> {
         let t = text.to_string();
         self.send(|reply| Req::SetValue {
             hwnd,
@@ -352,7 +361,14 @@ impl Sandbox {
         })
     }
 
-    pub fn set_window_bounds(&self, hwnd: isize, x: i32, y: i32, width: i32, height: i32) -> Result<()> {
+    pub fn set_window_bounds(
+        &self,
+        hwnd: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<()> {
         self.send(|reply| Req::MoveWindow {
             hwnd,
             x,
@@ -698,7 +714,13 @@ fn read_window_text(target: HWND) -> String {
         }
         let cap = (len as usize).min(1_048_576) + 1;
         let mut buf = vec![0u16; cap];
-        let copied = SendMessageW(target, WM_GETTEXT, WPARAM(cap), LPARAM(buf.as_mut_ptr() as isize)).0;
+        let copied = SendMessageW(
+            target,
+            WM_GETTEXT,
+            WPARAM(cap),
+            LPARAM(buf.as_mut_ptr() as isize),
+        )
+        .0;
         String::from_utf16_lossy(&buf[..copied.max(0) as usize])
     }
 }
@@ -752,7 +774,12 @@ fn send_wm_char_text(target: HWND, text: &str) -> usize {
 fn send_edit_replace_sel(target: HWND, text: &str) {
     let w = wide_nul(text);
     unsafe {
-        let _ = SendMessageW(target, EM_REPLACESEL, WPARAM(1), LPARAM(w.as_ptr() as isize));
+        let _ = SendMessageW(
+            target,
+            EM_REPLACESEL,
+            WPARAM(1),
+            LPARAM(w.as_ptr() as isize),
+        );
     }
 }
 
@@ -937,24 +964,26 @@ fn capture_canvas(state: &WorkerState) -> Result<RawFrame> {
             wbi.bmiHeader.biBitCount = 32;
             wbi.bmiHeader.biCompression = BI_RGB.0;
             let mut wbits: *mut c_void = std::ptr::null_mut();
-            if let Ok(hbm_win) = CreateDIBSection(hdc_win, &wbi, DIB_RGB_COLORS, &mut wbits, None, 0)
+            if let Ok(hbm_win) =
+                CreateDIBSection(hdc_win, &wbi, DIB_RGB_COLORS, &mut wbits, None, 0)
             {
                 let old_win = SelectObject(hdc_win, hbm_win);
                 let hwnd = HWND(win.hwnd as *mut _);
-                let ok_full = PrintWindow(hwnd, hdc_win, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+                let ok_full = PrintWindow(
+                    hwnd,
+                    hdc_win,
+                    windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT),
+                )
+                .as_bool();
                 if !ok_full {
-                    let _ = PrintWindow(hwnd, hdc_win, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(0));
+                    let _ = PrintWindow(
+                        hwnd,
+                        hdc_win,
+                        windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(0),
+                    );
                 }
                 let _ = BitBlt(
-                    hdc_canvas,
-                    win.left,
-                    win.top,
-                    ww,
-                    wh,
-                    hdc_win,
-                    0,
-                    0,
-                    SRCCOPY,
+                    hdc_canvas, win.left, win.top, ww, wh, hdc_win, 0, 0, SRCCOPY,
                 );
                 SelectObject(hdc_win, old_win);
                 let _ = DeleteObject(hbm_win);
@@ -1042,8 +1071,8 @@ fn resolve_text_target(state: &WorkerState, explicit: Option<isize>) -> Result<H
             return Ok(HWND(ch as *mut _));
         }
     }
-    let top = resolve_target_hwnd(state, None)
-        .ok_or_else(|| anyhow!("no window on sandbox desktop"))?;
+    let top =
+        resolve_target_hwnd(state, None).ok_or_else(|| anyhow!("no window on sandbox desktop"))?;
     let top_hwnd = HWND(top as *mut _);
     if let Some(ed) = find_editable_child(top_hwnd) {
         return Ok(ed);
@@ -1224,8 +1253,8 @@ fn sandbox_worker(
                                     };
                                 }
                                 state.focused_hwnd = Some(w.hwnd);
-                                state.focused_child =
-                                    find_editable_child(HWND(w.hwnd as *mut _)).map(|c| c.0 as isize);
+                                state.focused_child = find_editable_child(HWND(w.hwnd as *mut _))
+                                    .map(|c| c.0 as isize);
                                 found_win = Some(w);
                                 break;
                             }
@@ -1240,7 +1269,9 @@ fn sandbox_worker(
                         }));
                     }
                     Err(e) => {
-                        let _ = reply.send(Err(anyhow!("CreateProcessW('{exe}') on sandbox failed: {e}")));
+                        let _ = reply.send(Err(anyhow!(
+                            "CreateProcessW('{exe}') on sandbox failed: {e}"
+                        )));
                     }
                 }
             }
@@ -1277,9 +1308,7 @@ fn sandbox_worker(
                     .into_iter()
                     .find(|w| x >= w.left && x < w.right && y >= w.top && y < w.bottom);
                 let Some(win) = hit else {
-                    let _ = reply.send(Err(anyhow!(
-                        "no window on sandbox desktop at ({x},{y})"
-                    )));
+                    let _ = reply.send(Err(anyhow!("no window on sandbox desktop at ({x},{y})")));
                     continue;
                 };
                 let top = HWND(win.hwnd as *mut _);
@@ -1290,7 +1319,8 @@ fn sandbox_worker(
                 let mut pt = POINT { x, y };
                 unsafe {
                     let _ = ScreenToClient(target, &mut pt);
-                    let lp = LPARAM(((pt.y as u16 as usize) << 16 | (pt.x as u16 as usize)) as isize);
+                    let lp =
+                        LPARAM(((pt.y as u16 as usize) << 16 | (pt.x as u16 as usize)) as isize);
                     let (down, up, mk) = match button.trim().to_lowercase().as_str() {
                         "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
                         "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
@@ -1431,11 +1461,19 @@ fn sandbox_worker(
                     }
                     for &vk in vks.iter().rev() {
                         if vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU {
-                            let _ =
-                                PostMessageW(target, WM_KEYUP, WPARAM(vk.0 as usize), LPARAM(0xC000_0001u32 as isize));
+                            let _ = PostMessageW(
+                                target,
+                                WM_KEYUP,
+                                WPARAM(vk.0 as usize),
+                                LPARAM(0xC000_0001u32 as isize),
+                            );
                         } else {
-                            let _ =
-                                PostMessageW(target, WM_KEYUP, WPARAM(vk.0 as usize), LPARAM(0xC000_0001u32 as isize));
+                            let _ = PostMessageW(
+                                target,
+                                WM_KEYUP,
+                                WPARAM(vk.0 as usize),
+                                LPARAM(0xC000_0001u32 as isize),
+                            );
                         }
                     }
                 }
@@ -1548,14 +1586,16 @@ fn sandbox_worker(
                             if el.control_type == "button" {
                                 let _ = PostMessageW(ch, BM_CLICK, WPARAM(0), LPARAM(0));
                             } else {
-                                let _ = PostMessageW(ch, WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), LPARAM(0));
+                                let _ =
+                                    PostMessageW(ch, WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), LPARAM(0));
                                 let _ = PostMessageW(ch, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
                             }
                         }
                         let _ = reply.send(Ok((el, "win32_bm_click".to_string())));
                     }
                     None => {
-                        let _ = reply.send(Err(anyhow!("element not found via UIA or Win32 children")));
+                        let _ =
+                            reply.send(Err(anyhow!("element not found via UIA or Win32 children")));
                     }
                 }
             }
@@ -1577,7 +1617,8 @@ fn sandbox_worker(
                 if let Some((el, ch)) = children.into_iter().find(|(el, _)| el.id == id) {
                     let w = wide_nul(&text);
                     unsafe {
-                        let _ = SendMessageW(ch, WM_SETTEXT, WPARAM(0), LPARAM(w.as_ptr() as isize));
+                        let _ =
+                            SendMessageW(ch, WM_SETTEXT, WPARAM(0), LPARAM(w.as_ptr() as isize));
                     }
                     let _ = reply.send(Ok((el, "win32_wm_settext".to_string())));
                 } else {
@@ -1600,9 +1641,8 @@ fn sandbox_worker(
                     (Some(rw), Some(rh)) => (rw, rh, SWP_NOACTIVATE | SWP_NOZORDER),
                     _ => (0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER),
                 };
-                let res = unsafe {
-                    SetWindowPos(HWND(hwnd as *mut _), HWND_TOP, x, y, w, h, flags)
-                };
+                let res =
+                    unsafe { SetWindowPos(HWND(hwnd as *mut _), HWND_TOP, x, y, w, h, flags) };
                 let _ = reply.send(res.map_err(|e| anyhow!("SetWindowPos failed: {e}")));
             }
             Req::Stop(reply) => {

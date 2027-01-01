@@ -297,8 +297,16 @@ pub fn parse_server_event(raw: &str) -> LiveEvent {
             let parsed = calls
                 .iter()
                 .map(|c| ToolCallItem {
-                    id: c.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                    name: c.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    id: c
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    name: c
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                     args: c.get("args").cloned().unwrap_or(json!({})),
                 })
                 .collect();
@@ -354,18 +362,28 @@ pub async fn ask_once(
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     let url = cfg.full_connect_url()?;
-    let mut req = url
-        .into_client_request()
-        .map_err(|e| anyhow!("invalid realtime WS URL: {}", redact_secrets(&e.to_string())))?;
+    let mut req = url.into_client_request().map_err(|e| {
+        anyhow!(
+            "invalid realtime WS URL: {}",
+            redact_secrets(&e.to_string())
+        )
+    })?;
     if let Some(bearer) = cfg.bearer_key() {
-        let hv = format!("Bearer {bearer}").parse().map_err(|_| anyhow!("bad auth header"))?;
+        let hv = format!("Bearer {bearer}")
+            .parse()
+            .map_err(|_| anyhow!("bad auth header"))?;
         req.headers_mut().insert("Authorization", hv);
     }
 
     let (ws, _) = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(req))
         .await
         .map_err(|_| anyhow!("realtime WS connect timed out"))?
-        .map_err(|e| anyhow!("realtime WS connect failed: {}", redact_secrets(&e.to_string())))?;
+        .map_err(|e| {
+            anyhow!(
+                "realtime WS connect failed: {}",
+                redact_secrets(&e.to_string())
+            )
+        })?;
 
     let (mut write, mut read) = ws.split();
     let setup = build_setup_msg(&cfg.model, system_prompt, resume_handle, None);
@@ -522,7 +540,10 @@ mod tests {
             .unwrap();
             let tool_resp = r.next().await.unwrap().unwrap();
             let tool_json: Value = serde_json::from_str(&tool_resp.into_text().unwrap()).unwrap();
-            assert_eq!(tool_json["toolResponse"]["functionResponses"][0]["id"], "c1");
+            assert_eq!(
+                tool_json["toolResponse"]["functionResponses"][0]["id"],
+                "c1"
+            );
 
             w.send(Message::Text(
                 r#"{"serverContent":{"modelTurn":{"parts":[{"text":"pong Ё₽"}]}}}"#.into(),

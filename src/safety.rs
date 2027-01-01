@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsIconic, IsWindowVisible,
+    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
+    IsWindowVisible,
 };
 
 /// Global emergency stop flag triggered by double-Esc (or programmatic stop).
@@ -59,7 +59,8 @@ impl KillSwitch {
                 let mut last_press: Option<Instant> = None;
                 let start = Instant::now();
                 while ks.armed.load(Ordering::Acquire) {
-                    let down = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16) & 0x8000 != 0 };
+                    let down =
+                        unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16) & 0x8000 != 0 };
                     let now = Instant::now();
                     if update_double_press(down, &mut was_down, &mut last_press, now, window) {
                         ks.trigger();
@@ -176,7 +177,12 @@ pub fn is_sensitive_window(title: &str, class_name: &str) -> Option<&'static str
 
 /// Find visible windows inside (or overlapping) the target monitor bounds that must be blacked out
 /// before any screenshot leaves the machine.
-pub fn find_blackout_rects(monitor_left: i32, monitor_top: i32, monitor_right: i32, monitor_bottom: i32) -> Vec<BlackoutRect> {
+pub fn find_blackout_rects(
+    monitor_left: i32,
+    monitor_top: i32,
+    monitor_right: i32,
+    monitor_bottom: i32,
+) -> Vec<BlackoutRect> {
     struct Ctx {
         ml: i32,
         mt: i32,
@@ -246,7 +252,9 @@ pub fn find_blackout_rects(monitor_left: i32, monitor_top: i32, monitor_right: i
 /// Adapted in spirit from petrunner's rules & wingmode's zero-secret-logging discipline.
 pub fn redact_secrets(text: &str) -> String {
     let mut out = text.to_string();
-    for prefix in ["sk-", "sk_live_", "sk_test_", "ghp_", "gho_", "AIza", "tvly-", "tb-"] {
+    for prefix in [
+        "sk-", "sk_live_", "sk_test_", "ghp_", "gho_", "AIza", "tvly-", "tb-",
+    ] {
         while let Some(pos) = out.find(prefix) {
             let rest = &out[pos + prefix.len()..];
             let token_len = rest
@@ -327,14 +335,62 @@ mod tests {
         let mut last_press = None;
         let t0 = Instant::now();
         let win = Duration::from_millis(450);
-        assert!(!update_double_press(true, &mut was_down, &mut last_press, t0, win));
-        assert!(!update_double_press(true, &mut was_down, &mut last_press, t0 + Duration::from_millis(50), win));
-        assert!(!update_double_press(false, &mut was_down, &mut last_press, t0 + Duration::from_millis(60), win));
-        assert!(update_double_press(true, &mut was_down, &mut last_press, t0 + Duration::from_millis(200), win));
-        assert!(!update_double_press(false, &mut was_down, &mut last_press, t0 + Duration::from_millis(210), win));
+        assert!(!update_double_press(
+            true,
+            &mut was_down,
+            &mut last_press,
+            t0,
+            win
+        ));
+        assert!(!update_double_press(
+            true,
+            &mut was_down,
+            &mut last_press,
+            t0 + Duration::from_millis(50),
+            win
+        ));
+        assert!(!update_double_press(
+            false,
+            &mut was_down,
+            &mut last_press,
+            t0 + Duration::from_millis(60),
+            win
+        ));
+        assert!(update_double_press(
+            true,
+            &mut was_down,
+            &mut last_press,
+            t0 + Duration::from_millis(200),
+            win
+        ));
+        assert!(!update_double_press(
+            false,
+            &mut was_down,
+            &mut last_press,
+            t0 + Duration::from_millis(210),
+            win
+        ));
         // Slow press outside window must NOT trigger
-        assert!(!update_double_press(true, &mut was_down, &mut last_press, t0 + Duration::from_millis(300), win));
-        assert!(!update_double_press(false, &mut was_down, &mut last_press, t0 + Duration::from_millis(310), win));
-        assert!(!update_double_press(true, &mut was_down, &mut last_press, t0 + Duration::from_millis(900), win));
+        assert!(!update_double_press(
+            true,
+            &mut was_down,
+            &mut last_press,
+            t0 + Duration::from_millis(300),
+            win
+        ));
+        assert!(!update_double_press(
+            false,
+            &mut was_down,
+            &mut last_press,
+            t0 + Duration::from_millis(310),
+            win
+        ));
+        assert!(!update_double_press(
+            true,
+            &mut was_down,
+            &mut last_press,
+            t0 + Duration::from_millis(900),
+            win
+        ));
     }
 }

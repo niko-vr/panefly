@@ -6,15 +6,37 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ActionCmd {
-    Click { x: i32, y: i32, button: String, clicks: u32 },
-    Press { id: usize },
-    Type { text: String },
-    Hotkey { combo: String },
-    Scroll { delta_lines: i32 },
-    Circle { target: String, label: String },
-    Say { text: String },
-    Wait { ms: u64 },
-    Done { summary: String },
+    Click {
+        x: i32,
+        y: i32,
+        button: String,
+        clicks: u32,
+    },
+    Press {
+        id: usize,
+    },
+    Type {
+        text: String,
+    },
+    Hotkey {
+        combo: String,
+    },
+    Scroll {
+        delta_lines: i32,
+    },
+    Circle {
+        target: String,
+        label: String,
+    },
+    Say {
+        text: String,
+    },
+    Wait {
+        ms: u64,
+    },
+    Done {
+        summary: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -21,7 +21,9 @@ pub fn parse_local_command(input: &str) -> Option<LocalAction> {
 
     match lower.as_str() {
         "стоп" | "stop" | "отмена" | "cancel" => return Some(LocalAction::Stop),
-        "очисти" | "clear" | "убери подсказки" => return Some(LocalAction::ClearOverlay),
+        "очисти" | "clear" | "убери подсказки" => {
+            return Some(LocalAction::ClearOverlay)
+        }
         "скролл вниз" | "прокрути вниз" | "ниже" | "scroll down" => {
             return Some(LocalAction::Scroll { delta_lines: -5 })
         }

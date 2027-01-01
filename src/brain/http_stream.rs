@@ -68,7 +68,11 @@ impl HttpStreamBrain {
             .and_then(|d| d.as_array())
             .map(|a| {
                 a.iter()
-                    .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(|s| s.to_string()))
+                    .filter_map(|m| {
+                        m.get("id")
+                            .and_then(|id| id.as_str())
+                            .map(|s| s.to_string())
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -93,7 +97,9 @@ impl HttpStreamBrain {
                 .await;
             match res {
                 Ok(r) => out.push(json!({ "path": suffix, "http_status": r.status().as_u16() })),
-                Err(e) => out.push(json!({ "path": suffix, "error": redact_secrets(&e.to_string()) })),
+                Err(e) => {
+                    out.push(json!({ "path": suffix, "error": redact_secrets(&e.to_string()) }))
+                }
             }
         }
         out
@@ -247,7 +253,8 @@ impl HttpStreamBrain {
         let mut first_action_ms: Option<f64> = None;
 
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.map_err(|e| anyhow!("stream error: {}", redact_secrets(&e.to_string())))?;
+            let bytes =
+                chunk.map_err(|e| anyhow!("stream error: {}", redact_secrets(&e.to_string())))?;
             sse_buf.push_str(&String::from_utf8_lossy(&bytes));
 
             while let Some(nl) = sse_buf.find('\n') {

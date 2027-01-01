@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::time::Duration;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, LocalFree, HLOCAL};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_ALREADY_EXISTS, HLOCAL};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -100,20 +100,17 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
     }
     let meta = fs::symlink_metadata(dir)?;
     if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-        return Err(anyhow!("door dir refused (not a regular directory): {}", dir.display()));
+        return Err(anyhow!(
+            "door dir refused (not a regular directory): {}",
+            dir.display()
+        ));
     }
     Ok(())
 }
 
 pub fn random_key() -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
-    let status = unsafe {
-        BCryptGenRandom(
-            None,
-            &mut key,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
+    let status = unsafe { BCryptGenRandom(None, &mut key, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
     if status.is_err() {
         return Err(anyhow!("BCryptGenRandom failed: {status:?}"));
     }

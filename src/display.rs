@@ -11,7 +11,9 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiGetDeviceInterfaceDetailA, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_A,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, LPARAM, RECT, WAIT_TIMEOUT, BOOL};
+use windows::Win32::Foundation::{
+    CloseHandle, BOOL, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, LPARAM, RECT, WAIT_TIMEOUT,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
@@ -19,8 +21,8 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileA, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
     FILE_FLAG_WRITE_THROUGH, OPEN_EXISTING,
 };
-use windows::Win32::System::IO::{DeviceIoControl, GetOverlappedResultEx, OVERLAPPED};
 use windows::Win32::System::Threading::CreateEventA;
+use windows::Win32::System::IO::{DeviceIoControl, GetOverlappedResultEx, OVERLAPPED};
 use windows::Win32::UI::HiDpi::{
     GetDpiForMonitor, GetDpiForSystem, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
@@ -75,7 +77,12 @@ pub fn system_dpi() -> u32 {
 }
 
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
-    unsafe extern "system" fn cb(hmon: HMONITOR, _hdc: HDC, _rect: *mut RECT, data: LPARAM) -> BOOL {
+    unsafe extern "system" fn cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
         let out = &mut *(data.0 as *mut Vec<MonitorInfo>);
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
@@ -110,7 +117,12 @@ pub fn enumerate_monitors() -> Vec<MonitorInfo> {
 
     let mut monitors = Vec::new();
     unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut monitors as *mut _ as isize));
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(cb),
+            LPARAM(&mut monitors as *mut _ as isize),
+        );
     }
     monitors
 }
@@ -138,7 +150,11 @@ fn find_vdd_device_path() -> Result<Vec<u8>> {
             // Allocate a large buffer for SP_DEVICE_INTERFACE_DETAIL_DATA_A
             let mut detail_buf = vec![0u8; 512];
             let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_A;
-            (*detail_ptr).cbSize = if std::mem::size_of::<usize>() == 8 { 8 } else { 5 };
+            (*detail_ptr).cbSize = if std::mem::size_of::<usize>() == 8 {
+                8
+            } else {
+                5
+            };
 
             let mut required = 0u32;
             SetupDiGetDeviceInterfaceDetailA(
@@ -184,7 +200,9 @@ fn open_vdd_handle(path_nul: &[u8]) -> Result<HANDLE> {
             None,
         )?;
         if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
-            return Err(anyhow!("CreateFileA returned invalid handle for Parsec VDD"));
+            return Err(anyhow!(
+                "CreateFileA returned invalid handle for Parsec VDD"
+            ));
         }
         Ok(handle)
     }
@@ -209,7 +227,8 @@ fn vdd_ioctl(handle: HANDLE, code: u32, buf: &mut [u8]) -> Result<u32> {
             Some(&mut overlapped),
         );
         if let Err(e) = res {
-            if e.code() != ERROR_IO_PENDING.to_hresult() && e.code().0 as u32 != ERROR_IO_PENDING.0 {
+            if e.code() != ERROR_IO_PENDING.to_hresult() && e.code().0 as u32 != ERROR_IO_PENDING.0
+            {
                 let _ = CloseHandle(event);
                 return Err(anyhow!("DeviceIoControl(0x{code:08X}) failed: {e}"));
             }
@@ -239,7 +258,8 @@ pub fn probe_vdd() -> VddStatus {
             };
         }
     };
-    let path_str = String::from_utf8_lossy(&path_nul[..path_nul.len().saturating_sub(1)]).to_string();
+    let path_str =
+        String::from_utf8_lossy(&path_nul[..path_nul.len().saturating_sub(1)]).to_string();
     match open_vdd_handle(&path_nul) {
         Ok(handle) => {
             let mut buf = [0u8; VDD_IOCTL_BUFFER_SIZE];
@@ -320,7 +340,11 @@ impl ParsecVddSession {
 
     pub fn version(&self) -> Result<u32> {
         let mut buf = [0u8; VDD_IOCTL_BUFFER_SIZE];
-        vdd_ioctl(HANDLE(self.handle as *mut c_void), VDD_IOCTL_VERSION, &mut buf)?;
+        vdd_ioctl(
+            HANDLE(self.handle as *mut c_void),
+            VDD_IOCTL_VERSION,
+            &mut buf,
+        )?;
         Ok(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
     }
 
@@ -348,7 +372,12 @@ impl ParsecVddSession {
 
 /// Move a top-level window onto `mon` without activating or stealing focus.
 #[allow(dead_code)]
-pub fn move_window_to_monitor(hwnd: isize, mon: &MonitorInfo, x_off: i32, y_off: i32) -> Result<()> {
+pub fn move_window_to_monitor(
+    hwnd: isize,
+    mon: &MonitorInfo,
+    x_off: i32,
+    y_off: i32,
+) -> Result<()> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,

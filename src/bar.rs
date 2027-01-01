@@ -21,21 +21,21 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
     DeleteDC, DeleteObject, DrawTextW, EndPaint, InvalidateRect, SelectObject, SetBkColor,
     SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, FW_SEMIBOLD,
-    HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, FW_SEMIBOLD, HGDIOBJ,
+    PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HTCAPTION, IDC_ARROW, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_SETFONT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOPMOST,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    GetWindowTextW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HTCAPTION, IDC_ARROW, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFONT, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 
 use crate::brain::http_stream::HttpStreamBrain;
@@ -95,12 +95,7 @@ pub fn edit_rect(bar_w: i32) -> (i32, i32, i32, i32) {
     (x, y, w, h)
 }
 
-pub fn layout_bar_buttons(
-    bar_w: i32,
-    lang: Lang,
-    mode: BarMode,
-    busy: bool,
-) -> Vec<BarButton> {
+pub fn layout_bar_buttons(bar_w: i32, lang: Lang, mode: BarMode, busy: bool) -> Vec<BarButton> {
     let mut out = Vec::with_capacity(6);
     // Header right buttons
     let hh = 22;
@@ -158,7 +153,16 @@ fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn fill_rect_bgra(buf: &mut [u8], cw: i32, ch: i32, x0: i32, y0: i32, w: i32, h: i32, bgr: [u8; 3]) {
+fn fill_rect_bgra(
+    buf: &mut [u8],
+    cw: i32,
+    ch: i32,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    bgr: [u8; 3],
+) {
     let sx = x0.max(0);
     let sy = y0.max(0);
     let ex = (x0 + w).min(cw);
@@ -289,7 +293,9 @@ impl BarState {
             }
             let mut buf = vec![0u16; (len + 1) as usize];
             let got = GetWindowTextW(self.edit_hwnd, &mut buf);
-            String::from_utf16_lossy(&buf[..got as usize]).trim().to_string()
+            String::from_utf16_lossy(&buf[..got as usize])
+                .trim()
+                .to_string()
         }
     }
 
@@ -357,31 +363,23 @@ impl BarState {
                                     let size = img.as_ref().map(|(_, w, h)| (*w, *h));
                                     let mut spoken = Vec::new();
                                     let (cmds, metrics) = brain
-                                        .stream_step(
-                                            &prompt,
-                                            &els,
-                                            url,
-                                            size,
-                                            true,
-                                            None,
-                                            |cmd| {
-                                                if ks.is_stopped() {
-                                                    return;
+                                        .stream_step(&prompt, &els, url, size, true, None, |cmd| {
+                                            if ks.is_stopped() {
+                                                return;
+                                            }
+                                            if let ActionCmd::Say { text: ref s } = cmd {
+                                                let mut st = shared.lock().unwrap();
+                                                st.status_text = s.clone();
+                                                unsafe {
+                                                    let _ = PostMessageW(
+                                                        HWND(hwnd_raw as *mut c_void),
+                                                        WM_BAR_UPDATE,
+                                                        WPARAM(0),
+                                                        LPARAM(0),
+                                                    );
                                                 }
-                                                if let ActionCmd::Say { text: ref s } = cmd {
-                                                    let mut st = shared.lock().unwrap();
-                                                    st.status_text = s.clone();
-                                                    unsafe {
-                                                        let _ = PostMessageW(
-                                                            HWND(hwnd_raw as *mut c_void),
-                                                            WM_BAR_UPDATE,
-                                                            WPARAM(0),
-                                                            LPARAM(0),
-                                                        );
-                                                    }
-                                                }
-                                            },
-                                        )
+                                            }
+                                        })
                                         .await
                                         .map_err(|e| redact_secrets(&e.to_string()))?;
                                     for c in cmds {
@@ -436,7 +434,12 @@ impl BarState {
     fn spawn_viewer(&self) {
         if let Ok(exe) = std::env::current_exe() {
             let mut cmd = std::process::Command::new(exe);
-            cmd.args(["sandbox", "view", "--lang", self.lang.code().to_ascii_lowercase().as_str()]);
+            cmd.args([
+                "sandbox",
+                "view",
+                "--lang",
+                self.lang.code().to_ascii_lowercase().as_str(),
+            ]);
             let _ = cmd.spawn();
         }
     }
@@ -496,8 +499,26 @@ impl BarState {
 
                 // Input box well (#0D1117)
                 let (ex, ey, ew, eh) = edit_rect(cw);
-                fill_rect_bgra(buf, cw, ch, ex - 2, ey - 2, ew + 4, eh + 4, [0x17, 0x11, 0x0D]);
-                draw_border_bgra(buf, cw, ch, ex - 2, ey - 2, ew + 4, eh + 4, [0x4A, 0x40, 0x38]);
+                fill_rect_bgra(
+                    buf,
+                    cw,
+                    ch,
+                    ex - 2,
+                    ey - 2,
+                    ew + 4,
+                    eh + 4,
+                    [0x17, 0x11, 0x0D],
+                );
+                draw_border_bgra(
+                    buf,
+                    cw,
+                    ch,
+                    ex - 2,
+                    ey - 2,
+                    ew + 4,
+                    eh + 4,
+                    [0x4A, 0x40, 0x38],
+                );
 
                 // Buttons
                 for b in &buttons {
@@ -772,7 +793,12 @@ unsafe extern "system" fn bar_wnd_proc(
             }
             if py < HEADER_H {
                 let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-                let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_NCLBUTTONDOWN,
+                    WPARAM(HTCAPTION as usize),
+                    LPARAM(0),
+                );
             }
             LRESULT(0)
         }
@@ -837,7 +863,9 @@ fn create_bar_window(lang: Lang, show: bool) -> Result<(HWND, HWND)> {
             Default::default(),
             PCWSTR(edit_class.as_ptr()),
             PCWSTR(placeholder.as_ptr()),
-            WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_CHILD
+                | WS_VISIBLE
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
             ex + 4,
             ey + 5,
             ew - 8,
@@ -868,8 +896,11 @@ pub fn run_bar(lang: Lang) -> Result<()> {
                 LPARAM(1),
             );
         }
-        state.orig_edit_proc =
-            SetWindowLongPtrW(edit_hwnd, GWLP_WNDPROC, edit_subclass_proc as *const () as isize);
+        state.orig_edit_proc = SetWindowLongPtrW(
+            edit_hwnd,
+            GWLP_WNDPROC,
+            edit_subclass_proc as *const () as isize,
+        );
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
 
@@ -904,8 +935,8 @@ pub fn smoke_test_bar(out_path: &str, lang: Lang) -> Result<serde_json::Value> {
         rgb[i * 3 + 1] = bgra[i * 4 + 1];
         rgb[i * 3 + 2] = bgra[i * 4];
     }
-    let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
-        ImageBuffer::from_raw(BAR_W as u32, BAR_H as u32, rgb).ok_or_else(|| anyhow!("bad bar image"))?;
+    let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_raw(BAR_W as u32, BAR_H as u32, rgb)
+        .ok_or_else(|| anyhow!("bad bar image"))?;
     let path = PathBuf::from(out_path);
     if let Some(p) = path.parent() {
         let _ = std::fs::create_dir_all(p);

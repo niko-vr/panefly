@@ -7,8 +7,7 @@ use std::time::Instant;
 use windows::core::Interface;
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0,
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
@@ -91,7 +90,11 @@ impl RawFrame {
         Ok(buf.into_inner())
     }
 
-    pub fn to_data_url_jpeg(&self, quality: u8, max_width: Option<u32>) -> Result<(String, u32, u32)> {
+    pub fn to_data_url_jpeg(
+        &self,
+        quality: u8,
+        max_width: Option<u32>,
+    ) -> Result<(String, u32, u32)> {
         let (bytes, w, h) = self.encode_jpeg(quality, max_width)?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         Ok((format!("data:image/jpeg;base64,{b64}"), w, h))
@@ -275,7 +278,9 @@ impl DxgiCapturer {
                     Some(st) => {
                         let mut sd = D3D11_TEXTURE2D_DESC::default();
                         st.GetDesc(&mut sd);
-                        sd.Width != desc.Width || sd.Height != desc.Height || sd.Format != desc.Format
+                        sd.Width != desc.Width
+                            || sd.Height != desc.Height
+                            || sd.Format != desc.Format
                     }
                 };
                 if need_staging {
@@ -373,15 +378,7 @@ pub fn capture_gdi(monitor_index: usize) -> Result<RawFrame> {
         let hbm = CreateCompatibleBitmap(hdc_screen, w as i32, h as i32);
         let old = SelectObject(hdc_mem, hbm);
         let blit_ok = BitBlt(
-            hdc_mem,
-            0,
-            0,
-            w as i32,
-            h as i32,
-            hdc_screen,
-            mon.left,
-            mon.top,
-            SRCCOPY,
+            hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, mon.left, mon.top, SRCCOPY,
         );
 
         let mut bi = BITMAPINFO::default();

@@ -96,7 +96,9 @@ fn control_type_name(id: i32) -> &'static str {
     }
 }
 
-fn interactive_condition(uia: &IUIAutomation) -> Result<windows::Win32::UI::Accessibility::IUIAutomationCondition> {
+fn interactive_condition(
+    uia: &IUIAutomation,
+) -> Result<windows::Win32::UI::Accessibility::IUIAutomationCondition> {
     let ids = [
         UIA_ButtonControlTypeId.0,
         UIA_EditControlTypeId.0,
@@ -110,9 +112,11 @@ fn interactive_condition(uia: &IUIAutomation) -> Result<windows::Win32::UI::Acce
         UIA_DocumentControlTypeId.0,
     ];
     unsafe {
-        let mut cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ids[0]))?;
+        let mut cond =
+            uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ids[0]))?;
         for &ct in &ids[1..] {
-            let next = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct))?;
+            let next =
+                uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct))?;
             cond = uia.CreateOrCondition(&cond, &next)?;
         }
         Ok(cond)
@@ -159,7 +163,10 @@ fn collect_elements(
                 Ok(e) => e,
                 Err(_) => continue,
             };
-            let offscreen = el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+            let offscreen = el
+                .CurrentIsOffscreen()
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
             let rect = match el.CurrentBoundingRectangle() {
                 Ok(r) => r,
                 Err(_) => continue,
@@ -220,10 +227,12 @@ pub fn invoke_element_by_id(hwnd: isize, id: usize, max_items: usize) -> Result<
     let uia = automation()?;
     let (items, raw) = collect_elements(&uia, HWND(hwnd as *mut _), max_items.max(id + 10))?;
     let idx = id - 1;
-    let info = items
-        .get(idx)
-        .cloned()
-        .ok_or_else(|| anyhow!("element #{id} not found (window has {} elements)", items.len()))?;
+    let info = items.get(idx).cloned().ok_or_else(|| {
+        anyhow!(
+            "element #{id} not found (window has {} elements)",
+            items.len()
+        )
+    })?;
     let el = &raw[idx];
     unsafe {
         if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
@@ -275,10 +284,17 @@ pub fn invoke_element_by_name(hwnd: isize, query: &str, max_items: usize) -> Res
 }
 
 /// Set text on a UIA element `#N` (ValuePattern) without touching mouse/clipboard.
-pub fn set_element_value(hwnd: isize, id: usize, text: &str, max_items: usize) -> Result<UiElement> {
+pub fn set_element_value(
+    hwnd: isize,
+    id: usize,
+    text: &str,
+    max_items: usize,
+) -> Result<UiElement> {
     let uia = automation()?;
     let (items, raw) = collect_elements(&uia, HWND(hwnd as *mut _), max_items.max(id + 10))?;
-    let idx = id.checked_sub(1).ok_or_else(|| anyhow!("element id is 1-based"))?;
+    let idx = id
+        .checked_sub(1)
+        .ok_or_else(|| anyhow!("element id is 1-based"))?;
     let info = items
         .get(idx)
         .cloned()
@@ -306,7 +322,13 @@ pub fn format_elements_compact(elements: &[UiElement]) -> String {
         if label.is_empty() {
             continue;
         }
-        let inv = if e.can_invoke { " [inv]" } else if e.can_value { " [val]" } else { "" };
+        let inv = if e.can_invoke {
+            " [inv]"
+        } else if e.can_value {
+            " [val]"
+        } else {
+            ""
+        };
         out.push_str(&format!(
             "#{} {} \"{}\" @({},{}){}\n",
             e.id, e.control_type, label, e.cx, e.cy, inv
