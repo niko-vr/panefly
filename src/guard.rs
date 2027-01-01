@@ -247,6 +247,12 @@ fn check_profile_dir(value: &str, cwd: Option<&str>) -> Result<PathBuf> {
     }
     let p: PathBuf = p.components().collect();
     let path = normalized(&p);
+    // A share or a network drive can reach the same folders under a name the checks miss.
+    if path.as_bytes().get(1) != Some(&b':') {
+        return Err(anyhow!(
+            "refused: profile directory must be on a local drive"
+        ));
+    }
     let local = env_dir("LOCALAPPDATA").unwrap_or_default();
     let live = [
         env_dir("APPDATA").unwrap_or_default(),
@@ -479,11 +485,12 @@ fn firefox_profile_dirs(args: &mut Vec<String>, cwd: Option<&str>) -> Result<Vec
             return Err(anyhow!("refused: -profile may be given once"));
         }
         let inline = value.is_some();
+        // Rewritten in full: Firefox does not read a switch with spaces around it.
+        args[i - 1] = "-profile".to_string();
         let value = value.or_else(|| args.get(i).cloned()).unwrap_or_default();
         let dir = check_profile_dir(&value, cwd)?;
         let path = dir.to_string_lossy().into_owned();
         if inline {
-            args[i - 1] = "-profile".to_string();
             args.insert(i, path);
         } else {
             args[i] = path;
@@ -503,10 +510,18 @@ fn is_program_path(word: &str) -> bool {
         && !word.contains(['&', '|', ';', '"'])
 }
 
+/// A switch after which a shell takes a command: `/c`, `/k`, `/r`, `-c`, `-Command` and its
+/// abbreviations.
+fn is_command_switch(word: &str) -> bool {
+    matches!(word, "/c" | "/k" | "/r") || (word.len() > 1 && "-command".starts_with(word))
+}
+
+fn is_flag(word: &str) -> bool {
+    word.starts_with('-') || word.starts_with('/')
+}
+
 fn is_command_position(command: &[String]) -> bool {
-    command
-        .iter()
-        .all(|w| w.starts_with('-') || w.starts_with('/'))
+    command.last().is_some_and(|w| is_command_switch(w)) || command.iter().all(|w| is_flag(w))
 }
 
 /// Splits shell text into commands and their words, adding to the last command. Quotes keep a
@@ -572,20 +587,23 @@ fn opens_browser(args: &[String]) -> bool {
         let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
         BROWSERS.contains(&name.strip_suffix(".exe").unwrap_or(name))
     };
-    commands.iter().any(|command| {
-        let words: Vec<&str> = command
+    let web = |word: &str| {
+        ["http://", "https://", "microsoft-edge:"]
             .iter()
-            .map(String::as_str)
-            .skip_while(|w| w.starts_with('-') || w.starts_with('/'))
-            .collect();
-        let Some(first) = words.first() else {
+            .any(|p| word.starts_with(p))
+    };
+    let opens = |words: &[String]| {
+        let mut words = words.iter().map(String::as_str).skip_while(|w| is_flag(w));
+        let Some(first) = words.next() else {
             return false;
         };
-        browser(first)
-            || (OPENERS.contains(first)
-                && words[1..]
-                    .iter()
-                    .any(|w| browser(w) || w.starts_with("http://") || w.starts_with("https://")))
+        browser(first) || (OPENERS.contains(&first) && words.any(|w| browser(w) || web(w)))
+    };
+    // A command starts the line, and again after each switch that hands one to a shell.
+    commands.iter().any(|command| {
+        opens(command)
+            || (0..command.len())
+                .any(|i| is_command_switch(&command[i]) && opens(&command[i + 1..]))
     })
 }
 /// The part of `cmd /s /c "..."` that runs a batch file with its arguments.
@@ -685,6 +703,10 @@ mod tests {
         ];
         let cwd = root().to_string_lossy().into_owned();
         assert!(prepare(chrome, &args, Some(&cwd), &root(), true).is_err());
+        let share = "--user-data-dir=\\\\localhost\\C$\\x";
+        assert!(run(chrome, &[share]).is_err());
+        let spaced = run("C:\\nowhere\\firefox.exe", &[" -profile", "C:\\x"]).unwrap();
+        assert!(!spaced.command_line.contains("\" -profile\""));
         let two = ["-profile", "C:\\x", "-profile", "C:\\y"];
         assert!(run("C:\\nowhere\\firefox.exe", &two).is_err());
     }
@@ -727,6 +749,16 @@ mod tests {
             &["/c", "start", "\"\"", "chrome"],
             &["/c", "cd . && chrome.exe"],
             &["-NoProfile", "-Command", "Start-Process chrome"],
+            &[
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "Start-Process chrome",
+            ],
+            &["-Command", "cmd /c start https://example.com"],
+            &["/c", "cmd", "/c", "start", "chrome"],
+            &["/c", "start microsoft-edge:https://example.com"],
             &[
                 "/c",
                 "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
