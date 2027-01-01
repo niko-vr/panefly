@@ -4,7 +4,7 @@ Pure Rust Windows 11 desktop AI agent (no Python, no Electron, no autostart).
 
 ## Download
 
-Grab `panefly-v0.2.0-windows-x64.zip` from [Releases](https://github.com/niko-vr/panefly/releases) (or build from source with `cargo build --release`). The executable is unsigned, so Windows SmartScreen may warn on first run.
+Grab `panefly-v0.3.0-windows-x64.zip` from [Releases](https://github.com/niko-vr/panefly/releases) (or build from source with `cargo build --release`). The executable is unsigned, so Windows SmartScreen may warn on first run.
 
 ## Modules (`src/`)
 
@@ -130,7 +130,7 @@ cargo build --release
 - The viewer's `Stop agents` button made `sandbox_launch`, `sandbox_type_text`, `sandbox launch` and `sandbox exec` refuse, and `stop_agent` could not resume.
 - Not checked: the keyboard chords on a real keyboard, the 10-minute idle exit, Firefox and Edge, a long session.
 
-## Verified (2027-01-02, run bar and tray, debug build, unreleased)
+## Verified (2027-01-02, v0.3.0, run bar and tray, debug build)
 
 - `cargo test` 31/31.
 - In a viewer running on the hidden desktop, an app that only the user may open was refused.

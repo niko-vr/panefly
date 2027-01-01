@@ -1,6 +1,6 @@
 [package]
 name = "panefly"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Native Windows 11 desktop AI agent in pure Rust (Parsec VDD, DXGI, UIA, Cyrillic SendInput, Guide overlay, MCP, teambuff streaming)"
 license = "MIT"
