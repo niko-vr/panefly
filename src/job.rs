@@ -12,7 +12,8 @@ use windows::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
-const JOB_OBJECT_ASSIGN_PROCESS: u32 = 0x0001;
+const JOB_OBJECT_QUERY: u32 = 0x0004;
+const JOB_OBJECT_TERMINATE: u32 = 0x0008;
 const MAX_PIDS: usize = 1024;
 
 #[repr(C)]
@@ -23,6 +24,12 @@ struct ProcessIdList {
 }
 
 pub struct Job(HANDLE);
+
+// A job handle is a process-wide kernel handle with no thread affinity.
+unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
+
+pub const EXEC_JOB_PREFIX: &str = "Local\\panefly-exec-";
 
 pub fn desktop_job_name(desktop: &str) -> String {
     format!("Local\\panefly-job-{desktop}")
@@ -58,10 +65,11 @@ impl Job {
         }
     }
 
-    /// Opens the desktop owner's job only to add a process to it.
+    /// Opens another process's job to end it later.
     pub fn open(name: &str) -> Result<Self> {
         let n = wide(name);
-        let h = unsafe { OpenJobObjectW(JOB_OBJECT_ASSIGN_PROCESS, false, PCWSTR(n.as_ptr())) }
+        let access = JOB_OBJECT_QUERY | JOB_OBJECT_TERMINATE;
+        let h = unsafe { OpenJobObjectW(access, false, PCWSTR(n.as_ptr())) }
             .map_err(|e| anyhow!("OpenJobObjectW({name}): {e}"))?;
         Ok(Job(h))
     }

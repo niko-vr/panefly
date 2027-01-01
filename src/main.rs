@@ -67,6 +67,10 @@ async fn main() -> Result<()> {
         "sandbox" => cmd_sandbox(&args[1..]),
         "vdd" => cmd_vdd(&args[1..]),
         "ping" => cmd_ping(),
+        guard::CONSOLE_COMMAND => {
+            let encoded = args.get(1).map(String::as_str).unwrap_or("");
+            std::process::exit(exec::console(encoded)?)
+        }
         "--help" | "-h" | "help" => {
             print_help();
             Ok(())

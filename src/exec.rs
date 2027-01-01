@@ -2,27 +2,62 @@
 //! caller's input, output and exit code.
 
 use anyhow::{anyhow, Result};
+use base64::Engine;
 use serde_json::json;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::System::Console::{
-    GetConsoleMode, GetStdHandle, CONSOLE_MODE, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-    STD_OUTPUT_HANDLE,
+    GetConsoleMode, GetStdHandle, SetConsoleTitleW, CONSOLE_MODE, STD_ERROR_HANDLE,
+    STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, ResumeThread, WaitForSingleObject, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, INFINITE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-    STARTUPINFOW,
+    CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, INFINITE, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 
 use crate::client::Client;
 use crate::host::DEFAULT_DESKTOP;
-use crate::job::{desktop_job_name, Job};
+use crate::job::{Job, EXEC_JOB_PREFIX};
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+/// Runs an encoded command line in the console this process was started in, exactly as written.
+pub fn console(encoded: &str) -> Result<i32> {
+    let line = String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded)?)?;
+    let mut cmd_w = wide(&line);
+    let title = wide(&line);
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    let mut code = 1u32;
+    unsafe {
+        let _ = SetConsoleTitleW(PCWSTR(title.as_ptr()));
+        CreateProcessW(
+            PCWSTR::null(),
+            PWSTR(cmd_w.as_mut_ptr()),
+            None,
+            None,
+            false,
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        )
+        .map_err(|e| anyhow!("could not run '{line}': {e}"))?;
+        let _ = CloseHandle(pi.hThread);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        let _ = GetExitCodeProcess(pi.hProcess, &mut code);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(code as i32)
 }
 
 /// Returns the exit code of the command.
@@ -31,7 +66,8 @@ pub fn run(command: &[String]) -> Result<i32> {
         .split_first()
         .ok_or_else(|| anyhow!("usage: panefly sandbox exec -- <program> [args...]"))?;
 
-    let started = Client::connect_or_spawn()?.request(&json!({"t": "sandbox_start"}))?;
+    let mut daemon = Client::connect_or_spawn()?;
+    let started = daemon.request(&json!({"t": "sandbox_start"}))?;
     if started.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return Err(anyhow!("hidden desktop did not start: {started}"));
     }
@@ -93,10 +129,30 @@ pub fn run(command: &[String]) -> Result<i32> {
     }
     .map_err(|e| anyhow!("could not run '{exe}' on the hidden desktop: {e}"))?;
 
-    // In the desktop's job, `sandbox stop` ends this command and everything it started.
-    if let Err(e) = Job::open(&desktop_job_name(&desktop)).and_then(|job| job.assign(pi.hProcess)) {
-        eprintln!("panefly: warning: `sandbox stop` may not end this command's processes ({e})");
-    }
+    // A job of its own, which the daemon holds too: `sandbox stop` then ends this command and
+    // everything it started, even when this shell already runs inside another job.
+    let name = format!("{EXEC_JOB_PREFIX}{}-{}", std::process::id(), pi.dwProcessId);
+    let job = Job::create(&name).and_then(|(job, _)| {
+        job.assign(pi.hProcess)?;
+        let reply = daemon.request(&json!({"t": "sandbox_adopt", "job": name}))?;
+        if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(anyhow!("the daemon did not take the job: {reply}"));
+        }
+        Ok(job)
+    });
+    // Holding no connection while the command runs lets the daemon count itself idle.
+    drop(daemon);
+    let job = match job {
+        Ok(job) => job,
+        Err(e) => {
+            unsafe {
+                let _ = TerminateProcess(pi.hProcess, 1);
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+            }
+            return Err(anyhow!("'{exe}' was not run: {e}"));
+        }
+    };
     let mut code = 1u32;
     unsafe {
         ResumeThread(pi.hThread);
@@ -105,5 +161,6 @@ pub fn run(command: &[String]) -> Result<i32> {
         let _ = GetExitCodeProcess(pi.hProcess, &mut code);
         let _ = CloseHandle(pi.hProcess);
     }
+    drop(job);
     Ok(code as i32)
 }

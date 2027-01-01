@@ -3,7 +3,11 @@
 //! profiles untouched. Only the direct launch target is checked, not what it starts later.
 
 use anyhow::{anyhow, Result};
+use base64::Engine;
 use std::path::{Path, PathBuf};
+
+/// Internal subcommand that runs an encoded command line inside a console.
+pub const CONSOLE_COMMAND: &str = "__console";
 
 #[derive(Debug)]
 pub struct Prepared {
@@ -225,6 +229,8 @@ fn check_profile_dir(value: &str, cwd: Option<&str>) -> Result<()> {
         local.join("Chromium"),
         local.join("Vivaldi"),
         local.join("Mozilla"),
+        local.join("Yandex"),
+        local.join("librewolf"),
     ];
     if live.iter().any(|root| within(&path, root)) {
         return Err(anyhow!(
@@ -281,10 +287,7 @@ pub fn prepare(
         .unwrap_or_else(|| exe.clone());
 
     let joined = args.join(" ").to_ascii_lowercase();
-    if stem == "operguard"
-        || joined.contains("operguard request")
-        || joined.contains("operguard.exe request")
-    {
+    if stem == "operguard" || (joined.contains("operguard") && joined.contains("request")) {
         return Err(anyhow!(
             "refused: operguard asks the user for permission and its window must stay on his real screen; run it without panefly"
         ));
@@ -308,18 +311,16 @@ pub fn prepare(
         ));
     }
 
+    if matches!(stem.as_str(), "cmd" | "pwsh" | "powershell") && opens_browser(&args) {
+        return Err(anyhow!(
+            "refused: this asks the shell to open a browser, which would use the user's own profile; launch the browser or the URL directly"
+        ));
+    }
+
+    let yandex = stem == "browser" && program.to_ascii_lowercase().contains("yandex");
     let mut isolated_browser = false;
-    if CHROMIUM.contains(&stem.as_str()) {
-        let mut own_dir = false;
-        for a in &args {
-            if let Some((name, value)) = switch(a) {
-                if name == "user-data-dir" {
-                    check_profile_dir(value.unwrap_or(""), cwd)?;
-                    own_dir = true;
-                }
-            }
-        }
-        if !own_dir {
+    if yandex || CHROMIUM.contains(&stem.as_str()) {
+        if !own_profile_dir(&args, cwd)? {
             let dir = profile_root.join(stem.trim_end_matches("_proxy"));
             std::fs::create_dir_all(&dir)?;
             args.insert(0, format!("--user-data-dir={}", dir.display()));
@@ -327,10 +328,10 @@ pub fn prepare(
             args.insert(2, "--no-default-browser-check".to_string());
             isolated_browser = true;
         }
-    } else if stem == "firefox" {
+    } else if stem == "firefox" || stem == "librewolf" {
         let mut own_dir = false;
         for (i, a) in args.iter().enumerate() {
-            let Some((name, value)) = switch(a) else {
+            let Some((name, value)) = switch(a.trim()) else {
                 continue;
             };
             if name == "p" || name == "profilemanager" {
@@ -345,7 +346,7 @@ pub fn prepare(
             }
         }
         if !own_dir {
-            let dir = profile_root.join("firefox");
+            let dir = profile_root.join(&stem);
             std::fs::create_dir_all(&dir)?;
             args.insert(0, "-no-remote".to_string());
             args.insert(1, "-profile".to_string());
@@ -353,16 +354,9 @@ pub fn prepare(
             isolated_browser = true;
         }
     } else if SINGLE_INSTANCE.contains(&stem.as_str()) {
-        let mut own_dir = false;
-        for a in &args {
-            if let Some((name, value)) = switch(a) {
-                if name == "user-data-dir" {
-                    check_profile_dir(value.unwrap_or(""), cwd)?;
-                    own_dir = true;
-                }
-            }
-        }
-        if !own_dir {
+        // Only these are known to start a separate copy for a separate data directory.
+        let separable = matches!(stem.as_str(), "code" | "code - insiders" | "cursor");
+        if !(separable && own_profile_dir(&args, cwd)?) {
             return Err(anyhow!(
                 "refused: '{stem}' hands new windows to the copy running on the user's screen"
             ));
@@ -375,18 +369,98 @@ pub fn prepare(
     });
     let mut command_line = if batch {
         let shell = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
-        format!("{} /d /c {}", quote(&shell), join(&program, &args))
+        format!(
+            "{} /d /s /c \"{}\"",
+            quote(&shell),
+            batch_line(&program, &args)?
+        )
     } else {
         join(&program, &args)
     };
     if console_window && (batch || resolved.as_deref().is_some_and(is_console_program)) {
         // Classic conhost, so Windows Terminal on the user's screen never takes the console over.
-        command_line = format!("{} {command_line}", quote(&conhost()));
+        // conhost re-quotes what it is given, so the command line goes through panefly encoded.
+        let host = std::env::current_exe()?;
+        command_line = format!(
+            "{} {} {CONSOLE_COMMAND} {}",
+            quote(&conhost()),
+            quote(&host.to_string_lossy()),
+            base64::engine::general_purpose::STANDARD.encode(&command_line)
+        );
     }
     Ok(Prepared {
         command_line,
         isolated_browser,
     })
+}
+
+/// True if a `--user-data-dir` is given that is safe to use.
+fn own_profile_dir(args: &[String], cwd: Option<&str>) -> Result<bool> {
+    let mut own = false;
+    // Browsers ignore switches after a bare `--`.
+    for a in args.iter().map(|a| a.trim()).take_while(|a| *a != "--") {
+        if let Some((name, value)) = switch(a) {
+            if name == "user-data-dir" {
+                check_profile_dir(value.unwrap_or(""), cwd)?;
+                own = true;
+            }
+        }
+    }
+    Ok(own)
+}
+
+/// `start chrome`, `Start-Process https://...`, `chrome.exe` as a command. Only what can be
+/// read from the command line: scripts and encoded commands are not inspected.
+fn opens_browser(args: &[String]) -> bool {
+    const BROWSERS: [&str; 6] = ["chrome", "msedge", "brave", "firefox", "vivaldi", "opera"];
+    const OPENERS: [&str; 6] = [
+        "start",
+        "start-process",
+        "saps",
+        "ii",
+        "invoke-item",
+        "explorer",
+    ];
+    let line = args.join(" ").to_ascii_lowercase();
+    let browser = |word: &str| {
+        let name = word.rsplit(['\\', '/']).next().unwrap_or(word);
+        BROWSERS.contains(&name.strip_suffix(".exe").unwrap_or(name))
+    };
+    line.split([';', '&', '|', '(', ')', '{', '}', '\n'])
+        .any(|part| {
+            let words: Vec<&str> = part
+                .split([' ', '\t', '"', '\'', ','])
+                .filter(|w| !w.is_empty() && !matches!(*w, "/c" | "/k" | "-c" | "-command"))
+                .skip_while(|w| w.starts_with('-') || w.starts_with('/'))
+                .collect();
+            let Some(first) = words.first() else {
+                return false;
+            };
+            browser(first)
+                || (OPENERS.contains(first)
+                    && words[1..].iter().any(|w| {
+                        browser(w) || w.starts_with("http://") || w.starts_with("https://")
+                    }))
+        })
+}
+
+/// The part of `cmd /s /c "..."` that runs a batch file with its arguments.
+fn batch_line(program: &str, args: &[String]) -> Result<String> {
+    let mut line = format!("\"{program}\"");
+    for a in args {
+        if a.contains(['"', '%', '\r', '\n']) {
+            return Err(anyhow!(
+                "refused: cmd cannot pass '{a}' to a batch file unchanged"
+            ));
+        }
+        line.push(' ');
+        if a.is_empty() || a.contains([' ', '\t', '&', '|', '<', '>', '^', '(', ')']) {
+            line.push_str(&format!("\"{a}\""));
+        } else {
+            line.push_str(a);
+        }
+    }
+    Ok(line)
 }
 
 fn conhost() -> String {
@@ -461,6 +535,42 @@ mod tests {
             .command_line
             .to_ascii_lowercase()
             .contains("conhost.exe"));
+    }
+
+    #[test]
+    fn shells_may_not_open_a_browser() {
+        for args in [
+            &["/c", "start https://example.com"][..],
+            &["/c", "start", "\"\"", "chrome"],
+            &["/c", "cd . && chrome.exe"],
+            &["-NoProfile", "-Command", "Start-Process chrome"],
+        ] {
+            assert!(run("cmd.exe", args).is_err(), "{args:?} must be refused");
+        }
+        for args in [
+            &["/c", "curl https://example.com"][..],
+            &["/c", "npm start"],
+            &["/c", "tasklist /fi \"imagename eq chrome.exe\""],
+        ] {
+            assert!(run("cmd.exe", args).is_ok(), "{args:?} must be allowed");
+        }
+    }
+
+    #[test]
+    fn indirect_profile_tricks_are_refused_or_isolated() {
+        assert!(run("cmd.exe", &["/c", "& 'C:\\x\\operguard.exe' request"]).is_err());
+        assert!(run("C:\\nowhere\\Telegram.exe", &["--user-data-dir=C:\\x"]).is_err());
+        let p = run("C:\\nowhere\\chrome.exe", &["--", "--user-data-dir=C:\\x"]).unwrap();
+        assert!(p.isolated_browser);
+    }
+
+    #[test]
+    fn batch_arguments_keep_cmd_metacharacters_quoted() {
+        assert_eq!(
+            batch_line("C:\\a b\\x.cmd", &["c d".into(), "e&f".into()]).unwrap(),
+            "\"C:\\a b\\x.cmd\" \"c d\" \"e&f\""
+        );
+        assert!(batch_line("x.cmd", &["%PATH%".into()]).is_err());
     }
 
     #[test]

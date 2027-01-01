@@ -88,19 +88,21 @@ cargo build --release
 
 ## Verified (2027-01-01, shared hidden desktop, debug build, unreleased)
 
-- `cargo test` 19/19.
+- `cargo test` 23/23.
 - A Notepad opened with `sandbox launch` was visible to a separate `panefly mcp` process and in the viewer's headless render (`source: daemon`).
 - Chrome with a temporary profile on the hidden desktop: click, Cyrillic typing and `enter` changed the page as expected.
 - `sandbox stop` ended the whole Chrome tree and removed the temporary profile; other Chrome processes were left alone.
-- `sandbox exec` returned the command's output and exit code.
-- `operguard`, `explorer`, `wt`, `code` and `ms-settings:` launches were refused.
+- `sandbox exec` returned the command's output and exit code; `sandbox stop` also ended a still running command and processes an already finished one had left behind.
+- Batch files and quoted arguments reach programs unchanged, both with `exec` and in a console window on the hidden desktop.
+- `operguard`, `explorer`, `wt`, `code`, `ms-settings:`, a desktop named `Default` and `cmd /c start <url>` were refused.
 - Not checked: the 10-minute idle exit, Firefox and Edge, a long session.
 
 ## Known limits & next steps
 
 - The hidden desktop is not a security boundary: programs on it run as the same user with the same files and app data. Only browsers get a separate profile.
+- Only the command line of a launch is checked. A script or an encoded command run by a shell can still start a browser with the user's own profile.
 - Browser logins are not carried over; the temporary profile is removed on stop.
-- A console program started by a graphical app that is already on the hidden desktop may still open in Windows Terminal on the real screen.
+- A console program started by a graphical app or by `start` from a shell that is already on the hidden desktop may still open in Windows Terminal on the real screen.
 - Apps that keep a single running copy can pass a launch to the real screen; the known ones are refused, the list is not complete.
 
 - Windows 11 only (built directly on Win32 `CreateDesktopW`, DXGI, UIA, `SendInput`).

@@ -9,7 +9,8 @@ use anyhow::{anyhow, Result};
 use serde::Serialize;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
@@ -181,6 +182,24 @@ pub struct Sandbox {
     desktop_name: String,
     tx: Option<Sender<Req>>,
     worker: Option<JoinHandle<()>>,
+    job: Arc<Job>,
+    /// One per `sandbox exec` command: it cannot join the desktop job from inside another job.
+    exec_jobs: Vec<Job>,
+}
+
+/// Only panefly's own desktops: "Default" would be the user's real one.
+fn check_desktop_name(name: &str) -> Result<()> {
+    let ok = name.starts_with("Panefly")
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !ok {
+        return Err(anyhow!(
+            "refused: desktop name '{name}' must start with 'Panefly' and use only letters, digits, '-' and '_'"
+        ));
+    }
+    Ok(())
 }
 
 impl Sandbox {
@@ -190,10 +209,11 @@ impl Sandbox {
         } else {
             name.trim().to_string()
         };
+        check_desktop_name(&name)?;
         let w = width.clamp(640, 3840);
         let h = height.clamp(480, 2160);
         let (tx, rx) = mpsc::channel::<Req>();
-        let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<Arc<Job>>>();
         let name_t = name.clone();
         let worker = std::thread::Builder::new()
             .name("panefly-sandbox".to_string())
@@ -202,10 +222,12 @@ impl Sandbox {
             })?;
 
         match init_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(job)) => Ok(Self {
                 desktop_name: name,
                 tx: Some(tx),
                 worker: Some(worker),
+                job,
+                exec_jobs: Vec::new(),
             }),
             Ok(Err(e)) => {
                 let _ = worker.join();
@@ -232,7 +254,15 @@ impl Sandbox {
     }
 
     pub fn status(&self) -> Result<SandboxStatus> {
-        self.send(Req::Status)
+        let mut status: SandboxStatus = self.send(Req::Status)?;
+        status.process_count += self.exec_jobs.iter().map(|j| j.pids().len()).sum::<usize>();
+        Ok(status)
+    }
+
+    /// Takes over the job of a command started by another process, so that stop ends it too.
+    pub fn adopt(&mut self, job: Job) {
+        self.exec_jobs.retain(|j| !j.pids().is_empty());
+        self.exec_jobs.push(job);
     }
 
     pub fn list_windows(&self) -> Result<Vec<SandboxWindow>> {
@@ -385,21 +415,32 @@ impl Sandbox {
     }
 
     pub fn stop(mut self) -> Vec<u32> {
-        let terminated = if let Some(tx) = self.tx.take() {
-            let (rtx, rrx) = mpsc::channel();
-            if tx.send(Req::Stop(rtx)).is_ok() {
-                rrx.recv_timeout(Duration::from_secs(12))
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
+        self.shut_down()
+    }
+
+    fn shut_down(&mut self) -> Vec<u32> {
+        let Some(tx) = self.tx.take() else {
+            return Vec::new();
         };
+        // Processes first: a hung window blocks the worker until its process ends.
+        let mut terminated = self.job.terminate();
+        for job in self.exec_jobs.drain(..) {
+            terminated.extend(job.terminate());
+        }
+        let (rtx, rrx) = mpsc::channel();
+        let mut finished = true;
+        if tx.send(Req::Stop(rtx)).is_ok() {
+            match rrx.recv_timeout(Duration::from_secs(12)) {
+                Ok(Ok(rest)) => terminated.extend(rest),
+                Err(RecvTimeoutError::Timeout) => finished = false,
+                _ => {}
+            }
+        }
+        // A worker that is still stuck is left behind rather than waited for.
         if let Some(w) = self.worker.take() {
-            let _ = w.join();
+            if finished {
+                let _ = w.join();
+            }
         }
         terminated
     }
@@ -407,14 +448,7 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let (rtx, rrx) = mpsc::channel();
-            let _ = tx.send(Req::Stop(rtx));
-            let _ = rrx.recv_timeout(Duration::from_secs(12));
-        }
-        if let Some(w) = self.worker.take() {
-            let _ = w.join();
-        }
+        self.shut_down();
     }
 }
 
@@ -431,7 +465,7 @@ struct WorkerState {
     focused_child: Option<isize>,
     launched_pids: Vec<u32>,
     clipboard_local: String,
-    job: Job,
+    job: Arc<Job>,
     profile_root: PathBuf,
     owns_profiles: bool,
 }
@@ -1072,7 +1106,7 @@ fn sandbox_worker(
     width: u32,
     height: u32,
     rx: Receiver<Req>,
-    init_tx: Sender<Result<()>>,
+    init_tx: Sender<Result<Arc<Job>>>,
 ) {
     let orig_hdesk = unsafe { GetThreadDesktop(GetCurrentThreadId()) }.unwrap_or_default();
     let name_w = wide_nul(&name);
@@ -1100,13 +1134,7 @@ fn sandbox_worker(
 
     let profile_root = crate::guard::temp_profile_root(&name);
     let (job, owns_profiles) = match Job::create(&desktop_job_name(&name)) {
-        Ok((job, owner)) => {
-            if owner {
-                // Left behind by a previous owner that was killed.
-                let _ = std::fs::remove_dir_all(&profile_root);
-            }
-            (job, owner)
-        }
+        Ok((job, owner)) => (Arc::new(job), owner),
         Err(e) => {
             unsafe {
                 let _ = CloseDesktop(hdesk);
@@ -1124,7 +1152,11 @@ fn sandbox_worker(
         return;
     }
 
-    let _ = init_tx.send(Ok(()));
+    let _ = init_tx.send(Ok(job.clone()));
+    // Left behind by a previous owner that was killed. After the reply: it can take a while.
+    if owns_profiles {
+        let _ = std::fs::remove_dir_all(&profile_root);
+    }
 
     let mut state = WorkerState {
         name,
@@ -1552,13 +1584,6 @@ fn sandbox_worker(
                 let _ = reply.send(res.map_err(|e| anyhow!("SetWindowPos failed: {e}")));
             }
             Req::Stop(reply) => {
-                // Ensure any child-process windows spawned on this hidden desktop are also cleaned up.
-                let self_pid = std::process::id();
-                for w in enum_sandbox_windows(state.hdesk, state.focused_hwnd) {
-                    if w.pid != 0 && w.pid != self_pid && !state.launched_pids.contains(&w.pid) {
-                        state.launched_pids.push(w.pid);
-                    }
-                }
                 let _ = reply.send(Ok(shut_down_processes(&mut state)));
                 break;
             }
@@ -1694,20 +1719,20 @@ fn launch_process(
     })
 }
 
-/// Ends the whole process tree, plus owners of windows that are on the desktop but not in the job.
+/// Ends the whole process tree, then the owners of windows still on the desktop. PIDs kept
+/// from earlier launches are not used: Windows may have given them to another program since.
 fn shut_down_processes(state: &mut WorkerState) -> Vec<u32> {
     let self_pid = std::process::id();
-    for w in enum_sandbox_windows(state.hdesk, state.focused_hwnd) {
-        if w.pid != 0 && w.pid != self_pid && !state.launched_pids.contains(&w.pid) {
-            state.launched_pids.push(w.pid);
-        }
-    }
     let mut terminated = state.job.terminate();
-    for pid in terminate_pids(&mut state.launched_pids) {
-        if !terminated.contains(&pid) {
-            terminated.push(pid);
-        }
-    }
+    let mut owners: Vec<u32> = enum_sandbox_windows(state.hdesk, state.focused_hwnd)
+        .into_iter()
+        .map(|w| w.pid)
+        .filter(|&pid| pid != 0 && pid != self_pid)
+        .collect();
+    owners.sort_unstable();
+    owners.dedup();
+    terminated.extend(terminate_pids(&owners));
+    state.launched_pids.clear();
     if state.owns_profiles {
         // Files stay locked for a moment after the browser processes are gone.
         for _ in 0..20 {
@@ -1721,9 +1746,9 @@ fn shut_down_processes(state: &mut WorkerState) -> Vec<u32> {
     terminated
 }
 
-fn terminate_pids(pids: &mut Vec<u32>) -> Vec<u32> {
+fn terminate_pids(pids: &[u32]) -> Vec<u32> {
     let mut done = Vec::new();
-    for pid in std::mem::take(pids) {
+    for &pid in pids {
         unsafe {
             if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
                 if !h.is_invalid() {
@@ -1736,4 +1761,17 @@ fn terminate_pids(pids: &mut Vec<u32>) -> Vec<u32> {
         }
     }
     done
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::check_desktop_name;
+
+    #[test]
+    fn only_panefly_desktops_may_be_used() {
+        for name in ["Default", "default", "Winlogon", "Panefly\\x", "Panefly x"] {
+            assert!(check_desktop_name(name).is_err(), "{name} must be refused");
+        }
+        assert!(check_desktop_name("PaneflyAgent").is_ok());
+    }
 }

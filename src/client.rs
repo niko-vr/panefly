@@ -44,7 +44,13 @@ impl Client {
         }
         spawn_daemon()?;
         let deadline = Instant::now() + Duration::from_secs(8);
+        let mut spawned = Instant::now();
         loop {
+            // A daemon that was just exiting makes the new one quit; start another.
+            if spawned.elapsed() >= Duration::from_secs(1) {
+                spawn_daemon()?;
+                spawned = Instant::now();
+            }
             match Self::connect() {
                 Ok(c) => return Ok(c),
                 Err(e) if Instant::now() >= deadline => {

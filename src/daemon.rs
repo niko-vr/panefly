@@ -16,6 +16,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use crate::display::{enumerate_monitors, probe_vdd};
 use crate::host::{ensure_started, run_tool, DEFAULT_DESKTOP};
 use crate::ipc::{door_dir, verify_key_hex, DoorServer, MAX_LINE_BYTES};
+use crate::job::{Job, EXEC_JOB_PREFIX};
 use crate::safety::KillSwitch;
 use crate::sandbox::Sandbox;
 
@@ -85,7 +86,7 @@ fn exit_if_idle(state: &State) {
     let busy = guard.as_ref().is_some_and(|s| {
         s.status()
             .map(|st| st.process_count > 0 || st.window_count > 0)
-            .unwrap_or(false)
+            .unwrap_or(true)
     });
     if !busy {
         if let Some(s) = guard.take() {
@@ -190,6 +191,20 @@ fn handle(state: &State, val: &Value) -> Value {
                     }
                     Err(e) => fail(e),
                 }
+            }
+        }
+        "sandbox_adopt" => {
+            let name = str_of("job").unwrap_or("");
+            if !name.starts_with(EXEC_JOB_PREFIX) {
+                return fail("not an exec job");
+            }
+            match (state.sandbox.lock().unwrap().as_mut(), Job::open(name)) {
+                (Some(s), Ok(job)) => {
+                    s.adopt(job);
+                    json!({"ok": true})
+                }
+                (None, _) => not_started(),
+                (_, Err(e)) => fail(e),
             }
         }
         "sandbox_status" => match state.sandbox.lock().unwrap().as_ref() {
