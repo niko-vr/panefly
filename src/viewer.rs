@@ -2,7 +2,8 @@
 //!
 //! Displays the live hidden-desktop canvas inside a regular resizable window on the user's screen
 //! and forwards clicks, cursor movement, wheel scroll, Unicode/Cyrillic typing, and shortcuts
-//! back into the sandbox without ever calling `SwitchDesktop` or touching the user's clipboard.
+//! back into the sandbox without ever calling `SwitchDesktop`. The user's clipboard is read
+//! only when they press Ctrl+V in this window. The Stop button is the emergency stop.
 //!
 //! Closing the window detaches cleanly (leaves a daemon-owned sandbox running; stops a local
 //! standalone sandbox owned by the viewer itself).
@@ -15,6 +16,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
@@ -22,7 +24,9 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_SINGLELINE, DT_VCENTER, FW_MEDIUM, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11,
     VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_NEXT,
@@ -41,11 +45,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::client::Client;
 use crate::config::app_data_dir;
 use crate::i18n::Lang;
+use crate::safety::KillSwitch;
 use crate::sandbox::Sandbox;
 
 const TOOLBAR_H: i32 = 42;
 const TIMER_REFRESH_ID: usize = 1;
 const REFRESH_MS: u32 = 80; // ~12.5 fps
+const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Debug, Clone)]
 pub struct ViewerFrame {
@@ -73,6 +79,7 @@ pub enum BtnId {
     Pause,
     Refresh,
     Snapshot,
+    Stop,
 }
 
 #[derive(Debug, Clone)]
@@ -238,6 +245,7 @@ impl ViewerBackend for DaemonBackend {
     fn click_xy(&mut self, x: i32, y: i32, button: &str, clicks: u32) -> Result<()> {
         let _ = self.rpc(json!({
             "t": "sandbox_click_xy",
+            "user": true,
             "x": x,
             "y": y,
             "button": button,
@@ -258,6 +266,7 @@ impl ViewerBackend for DaemonBackend {
     fn scroll(&mut self, delta_lines: i32, x: i32, y: i32) -> Result<()> {
         let _ = self.rpc(json!({
             "t": "sandbox_scroll",
+            "user": true,
             "delta_lines": delta_lines,
             "x": x,
             "y": y
@@ -268,6 +277,7 @@ impl ViewerBackend for DaemonBackend {
     fn type_text(&mut self, text: &str) -> Result<()> {
         let _ = self.rpc(json!({
             "t": "sandbox_type_text",
+            "user": true,
             "text": text
         }))?;
         Ok(())
@@ -276,6 +286,7 @@ impl ViewerBackend for DaemonBackend {
     fn hotkey(&mut self, combo: &str) -> Result<()> {
         let _ = self.rpc(json!({
             "t": "sandbox_hotkey",
+            "user": true,
             "combo": combo
         }))?;
         Ok(())
@@ -320,16 +331,22 @@ pub fn client_to_sandbox(
     Some((sx.clamp(0, src_w as i32 - 1), sy.clamp(0, src_h as i32 - 1)))
 }
 
-pub fn layout_toolbar_buttons(client_w: i32, paused: bool, lang: Lang) -> Vec<ToolbarButton> {
+pub fn layout_toolbar_buttons(
+    client_w: i32,
+    paused: bool,
+    stopped: bool,
+    lang: Lang,
+) -> Vec<ToolbarButton> {
     let mut right = client_w - 10;
     let bh = 26;
     let by = (TOOLBAR_H - bh) / 2;
     let gap = 6;
-    let defs: [(BtnId, &str, i32); 4] = [
+    let defs: [(BtnId, &str, i32); 5] = [
         (BtnId::LangToggle, lang.code(), 38),
         (BtnId::Snapshot, lang.snapshot(), 82),
         (BtnId::Refresh, lang.refresh(), 88),
         (BtnId::Pause, lang.pause(paused), 74),
+        (BtnId::Stop, lang.stop_agents(stopped), 104),
     ];
     let mut out = Vec::with_capacity(defs.len());
     for (id, label, w) in defs {
@@ -502,6 +519,7 @@ struct ViewerState {
     flash_msg: Option<(String, Instant)>,
     last_error: Option<String>,
     ui_font: isize,
+    ks: KillSwitch,
 }
 
 impl ViewerState {
@@ -546,6 +564,7 @@ impl ViewerState {
             flash_msg: None,
             last_error: None,
             ui_font,
+            ks: KillSwitch::new(),
         }
     }
 
@@ -554,6 +573,9 @@ impl ViewerState {
             if Instant::now() < until {
                 return msg.clone();
             }
+        }
+        if let Some(reason) = self.ks.reason() {
+            return self.lang.agents_stopped(&reason);
         }
         if let Some(ref err) = self.last_error {
             return self.lang.error_prefix(self.backend.source_label(), err);
@@ -652,7 +674,8 @@ impl ViewerState {
     ) -> Option<Vec<u8>> {
         let cw = cw.max(1);
         let ch = ch.max(1);
-        let buttons = layout_toolbar_buttons(cw, self.paused, self.lang);
+        let stopped = self.ks.is_stopped();
+        let buttons = layout_toolbar_buttons(cw, self.paused, stopped, self.lang);
         self.buttons = buttons.clone();
         let canvas_rect = if let Some(ref f) = self.frame {
             compute_canvas_rect(cw, ch, f.width, f.height)
@@ -691,7 +714,7 @@ impl ViewerState {
                 fill_rect_bgra(buf, cw, ch, 0, TOOLBAR_H - 1, cw, 1, [0x3D, 0x36, 0x30]);
 
                 // Status dot (green when live, amber when paused, red on error)
-                let dot_bgr = if self.last_error.is_some() {
+                let dot_bgr = if self.last_error.is_some() || stopped {
                     [0x47, 0x47, 0xE5]
                 } else if self.paused {
                     [0x33, 0xB3, 0xF5]
@@ -719,7 +742,14 @@ impl ViewerState {
                 for b in &buttons {
                     let hovered = self.hover_btn == Some(b.id);
                     let active_pause = b.id == BtnId::Pause && self.paused;
-                    let fill = if active_pause {
+                    let fill = if b.id == BtnId::Stop {
+                        // Red while it can stop the agents, amber once they are stopped.
+                        if stopped {
+                            [0x1F, 0x70, 0x9A]
+                        } else {
+                            [0x2E, 0x2E, 0xA8]
+                        }
+                    } else if active_pause {
                         [0x80, 0x54, 0x1F]
                     } else if hovered {
                         [0x40, 0x36, 0x2E]
@@ -864,6 +894,26 @@ fn map_vk_to_hotkey(vk: u16, ctrl: bool) -> Option<&'static str> {
     }
 }
 
+fn clipboard_text(owner: HWND) -> Option<String> {
+    unsafe {
+        OpenClipboard(owner).ok()?;
+        let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|handle| {
+            let memory = HGLOBAL(handle.0);
+            let ptr = GlobalLock(memory) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(ptr, GlobalSize(memory) / 2);
+            let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..end]).replace("\r\n", "\n");
+            let _ = GlobalUnlock(memory);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        text.filter(|t| !t.is_empty())
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -950,6 +1000,14 @@ unsafe extern "system" fn wnd_proc(
                             state.save_snapshot();
                             let _ = InvalidateRect(hwnd, None, false);
                         }
+                        BtnId::Stop => {
+                            if state.ks.is_stopped() {
+                                state.ks.resume();
+                            } else {
+                                state.ks.trigger("viewer button");
+                            }
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -1026,7 +1084,14 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN => {
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             if let Some(combo) = map_vk_to_hotkey(wparam.0 as u16, ctrl) {
-                if let Err(e) = state.backend.hotkey(combo) {
+                // Paste means the user's clipboard here, which the hidden desktop cannot reach
+                // by key messages.
+                let sent = match (combo, clipboard_text(hwnd)) {
+                    ("ctrl+v", Some(text)) => state.backend.type_text(&text),
+                    ("ctrl+v", None) => Ok(()),
+                    _ => state.backend.hotkey(combo),
+                };
+                if let Err(e) = sent {
                     state.last_error = Some(e.to_string());
                 } else {
                     state.refresh();
@@ -1120,6 +1185,7 @@ pub fn run_viewer(
             let cwd = std::env::current_dir().ok();
             if let Err(e) = daemon.rpc(json!({
                 "t": "sandbox_launch",
+                "user": true,
                 "exe": exe,
                 "cwd": cwd,
                 "wait_ms": 3000
@@ -1137,6 +1203,7 @@ pub fn run_viewer(
     let hwnd = create_viewer_window(&title, init_w, init_h)?;
 
     let mut state = Box::new(ViewerState::new(backend, lang));
+    state.ks.start_hotkey_listener();
     state.refresh();
     let state_ptr = &mut *state as *mut ViewerState;
 
@@ -1268,21 +1335,21 @@ mod tests {
 
     #[test]
     fn test_toolbar_buttons_layout() {
-        let ru = layout_toolbar_buttons(1024, false, Lang::Ru);
-        assert_eq!(ru.len(), 4);
+        let ru = layout_toolbar_buttons(1024, false, false, Lang::Ru);
+        assert_eq!(ru.len(), 5);
         assert!(ru.iter().all(|b| b.x >= 0 && b.x + b.w <= 1024));
         assert_eq!(ru[0].label, "RU");
         assert_eq!(ru[3].label, "Пауза");
-        let ru_paused = layout_toolbar_buttons(1024, true, Lang::Ru);
+        let ru_paused = layout_toolbar_buttons(1024, true, false, Lang::Ru);
         assert_eq!(ru_paused[3].label, "Пуск");
 
-        let en = layout_toolbar_buttons(1024, false, Lang::En);
+        let en = layout_toolbar_buttons(1024, false, false, Lang::En);
         assert_eq!(en[0].label, "EN");
         assert_eq!(en[1].label, "Snapshot");
         assert_eq!(en[2].label, "Refresh");
         assert_eq!(en[3].label, "Pause");
         assert_eq!(
-            layout_toolbar_buttons(1024, true, Lang::En)[3].label,
+            layout_toolbar_buttons(1024, true, true, Lang::En)[3].label,
             "Resume"
         );
     }

@@ -4,16 +4,16 @@ Pure Rust Windows 11 desktop AI agent (single ~3.15 MB binary, no Python, no Ele
 
 ## Download
 
-Grab `panefly-v0.1.0-windows-x64.zip` from [Releases](https://github.com/niko-vr/panefly/releases) (or build from source with `cargo build --release`). The executable is unsigned, so Windows SmartScreen may warn on first run.
+Grab `panefly-v0.2.0-windows-x64.zip` from [Releases](https://github.com/niko-vr/panefly/releases) (or build from source with `cargo build --release`). The executable is unsigned, so Windows SmartScreen may warn on first run.
 
 ## Modules (`src/`)
 
 - `config.rs` — loads `TEAMBUFF_API_KEY` / `TEAMBUFF_BASE_URL` from env or OpenCode's `providers.teambuff.settings` without printing keys.
 - `i18n.rs` — EN/RU localization auto-detected from Windows UI language (`GetUserDefaultUILanguage`), overrideable via `--lang en|ru` or `PANEFLY_LANG`, with live `EN`/`RU` toggle in both UI windows.
-- `safety.rs` — double-Esc `KillSwitch` (`update_double_press` pure state machine + 2ms poller), `PrivacyGuard` blackout detection (password managers, RU/BY banks, Gosuslugi, Windows Security), `redact_secrets`, `requires_human_confirm`.
+- `safety.rs` — `KillSwitch` (emergency stop shared by all panefly processes, see below), `PrivacyGuard` blackout detection (password managers, RU/BY banks, Gosuslugi, Windows Security), `redact_secrets`, `requires_human_confirm`.
 - `sandbox.rs` — isolated hidden Win32 desktop (`CreateDesktopW`, never calls `SwitchDesktop`/`SendInput`/`SetCursorPos`) with its own worker thread (`SetThreadDesktop`), own virtual cursor, own focus, own internal clipboard (`EM_GETSEL`/`EM_REPLACESEL`), `PrintWindow(PW_RENDERFULLCONTENT)` canvas capture with sensitive-window blackout + Guide ring, UIA-first element invocation with Win32 `BM_CLICK`/`WM_SETTEXT` fallback, and synchronous `SendMessageTimeoutW(WM_CHAR)` Cyrillic input.
-- `viewer.rs` — native resizable Win32 viewer window (`panefly sandbox view`) with EN/RU dark toolbar (`Pause`/`Resume`, `Refresh`, `Snapshot`, `EN`/`RU`), bilinear letterboxed canvas scaling, accurate click/move/wheel/Unicode/shortcut forwarding (never calls `SwitchDesktop` or touches user clipboard), shows the shared hidden desktop through the daemon (`--standalone` starts a private one), plus headless `--smoke-out` renderer check.
-- `bar.rs` — native Win32 floating chat bar (`panefly ui`) with draggable header, `Sandbox`/`Screen` mode toggle, `View`, `EN`/`RU`, native Cyrillic-safe `EDIT` input (`Enter` to run), background Layer-0 + `teambuff` streaming runner, `Say` (SAPI5 TTS), and double-Esc kill switch, plus headless `--smoke-out` renderer check.
+- `viewer.rs` — native resizable Win32 viewer window (`panefly sandbox view`) with EN/RU dark toolbar (`Stop agents`/`Allow agents`, `Pause`/`Resume`, `Refresh`, `Snapshot`, `EN`/`RU`), bilinear letterboxed canvas scaling, accurate click/move/wheel/Unicode/shortcut forwarding (never calls `SwitchDesktop`; reads the user's clipboard only when they press `Ctrl+V` in it), shows the shared hidden desktop through the daemon (`--standalone` starts a private one), plus headless `--smoke-out` renderer check.
+- `bar.rs` — native Win32 floating chat bar (`panefly ui`) with draggable header, `Sandbox`/`Screen` mode toggle, `View`, `EN`/`RU`, native Cyrillic-safe `EDIT` input (`Enter` to run), background Layer-0 + `teambuff` streaming runner, `Say` (SAPI5 TTS), and the emergency stop, plus headless `--smoke-out` renderer check.
 - `voice.rs` — pure-Rust Windows voice I/O: offline TTS via SAPI5 COM `IDispatch` (`panefly voice speak`, `--wav` file output), 16 kHz mono PCM16 mic capture via `winmm.dll`, and OpenAI-compatible `/v1/audio/transcriptions` STT upload (`PANEFLY_STT_URL` / `PANEFLY_STT_API_KEY` / `OPENAI_API_KEY`).
 - `display.rs` — Per-Monitor DPI v2, monitor enumeration, Parsec VDD IOCTL session (`ADD`, `REMOVE`, `UPDATE`, `VERSION`, 50 ms keepalive, `add_display_and_wait`, `move_window_to_monitor`) ported from `tools/windowspc-mcp`.
 - `capture.rs` — DXGI Desktop Duplication (`B8G8R8A8_UNORM`), skips empty `LastPresentTime == 0` frames, falls back to GDI on static timeout/all-black frame, applies PrivacyGuard blackout before encoding.
@@ -27,9 +27,19 @@ Grab `panefly-v0.1.0-windows-x64.zip` from [Releases](https://github.com/niko-vr
 - `daemon.rs` / `client.rs` - one local process owns the hidden desktop; MCP servers, the CLI and the viewer are its clients. It is started on demand (never at logon) and leaves after 10 minutes without clients and without programs.
 - `host.rs` - the `sandbox_*` tool implementations run inside the daemon.
 - `job.rs` - job object holding everything started on the hidden desktop, so `stop` ends whole process trees.
-- `guard.rs` - keeps launches off the user's screen: temporary browser profiles, classic console host, refusal of programs that hand their window to a copy on the real screen (and of `operguard`, whose dialog must stay there).
+- `guard.rs` - keeps launches off the user's screen: a separate browser profile for agents, classic console host, refusal of programs that hand their window to a copy on the real screen (and of `operguard`, whose dialog must stay there).
 - `exec.rs` - `sandbox exec`.
 - `main.rs` — unified CLI (`doctor`, `bench`, `daemon`, `ui`, `voice`, `live`, `mcp`, `capture`, `elements`, `press`, `type`, `hotkey`, `guide`, `local`, `run`, `sandbox`, `vdd`, `ping`).
+
+## Emergency stop
+
+`Ctrl+Alt+Pause` (or `Ctrl+Alt+Backspace`) stops the agents: every process of panefly then refuses launches, clicks, typing and other actions until the user resumes, also after a restart. Resume with the `Allow agents` button in the viewer or `Ctrl+Alt+Shift+Pause` (`Backspace`). No tool or command resumes. The keys work while an MCP server, the daemon, the bar or a viewer is running.
+
+The stop is a flag file (`%LOCALAPPDATA%\panefly\stopped`): it holds back an agent that uses panefly, not a program that deletes the file.
+
+## Browser logins
+
+Chrome, Edge and other browsers opened on the hidden desktop use a separate profile in `%LOCALAPPDATA%\panefly\browser-profiles`, never the user's own. Sign in once there (`panefly sandbox view --launch https://example.com`) and agents stay signed in. Agents can read anything that profile can open, so sign in only to accounts they may use.
 
 ## Quick commands
 
@@ -97,11 +107,20 @@ cargo build --release
 - `operguard`, `explorer`, `wt`, `code`, `ms-settings:`, a desktop named `Default` and `cmd /c start <url>` were refused.
 - Not checked: the 10-minute idle exit, Firefox and Edge, a long session.
 
+## Verified (2027-01-02, v0.2.0, debug build)
+
+- `cargo test` 25/25.
+- A cookie and `localStorage` set in the agent profile were still there after `sandbox stop` and a new launch.
+- Chrome on the hidden desktop: typing (Latin and Cyrillic), `Backspace`, `Tab` and `Enter` sent one right after another arrived in order.
+- The viewer's `Stop agents` button made `sandbox_launch`, `sandbox_type_text`, `sandbox launch` and `sandbox exec` refuse, and `stop_agent` could not resume.
+- Not checked: the keyboard chords on a real keyboard, the 10-minute idle exit, Firefox and Edge, a long session.
+
 ## Known limits & next steps
 
 - The hidden desktop is not a security boundary: programs on it run as the same user with the same files and app data. Only browsers get a separate profile.
+- The browser address bar cannot be typed into on the hidden desktop, and `Ctrl`/`Alt` shortcuts do not reach browser windows. Open pages with `sandbox launch <url>`.
+- `sandbox stop` ends everything on the hidden desktop, including what other agents opened there.
 - Only the command line of a launch is checked. A script or an encoded command run by a shell can still start a browser with the user's own profile.
-- Browser logins are not carried over; the temporary profile is removed on stop.
 - A console program started by a graphical app or by `start` from a shell that is already on the hidden desktop may still open in Windows Terminal on the real screen.
 - Apps that keep a single running copy can pass a launch to the real screen; the known ones are refused, the list is not complete.
 

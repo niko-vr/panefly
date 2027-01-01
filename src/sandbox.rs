@@ -8,7 +8,6 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use std::ffi::c_void;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -26,7 +25,8 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentThreadId, OpenProcess, ResumeThread, TerminateProcess,
-    CREATE_SUSPENDED, PROCESS_INFORMATION, PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
@@ -35,9 +35,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageW,
     SetWindowPos, BM_CLICK, HWND_TOP, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
-    WM_CHAR, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTEXT,
+    WM_CHAR, WM_CLOSE, WM_GETTEXT, WM_GETTEXTLENGTH, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTEXT,
 };
 
 use crate::capture::{fast_frame_hash, CaptureMeta, RawFrame};
@@ -50,6 +50,8 @@ use crate::uia::{
 };
 
 const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
+const BROWSER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const HOTKEY_SETTLE: Duration = Duration::from_millis(120);
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
@@ -174,6 +176,8 @@ enum Req {
         height: Option<i32>,
         reply: Sender<Result<()>>,
     },
+    /// Lets browsers save their state before their processes are ended.
+    CloseBrowsers(Sender<Result<()>>),
     Stop(Sender<Result<Vec<u32>>>),
 }
 
@@ -422,6 +426,10 @@ impl Sandbox {
         let Some(tx) = self.tx.take() else {
             return Vec::new();
         };
+        let (rtx, rrx) = mpsc::channel();
+        if tx.send(Req::CloseBrowsers(rtx)).is_ok() {
+            let _ = rrx.recv_timeout(BROWSER_CLOSE_TIMEOUT + Duration::from_secs(1));
+        }
         // Processes first: a hung window blocks the worker until its process ends.
         let mut terminated = self.job.terminate();
         for job in self.exec_jobs.drain(..) {
@@ -466,8 +474,6 @@ struct WorkerState {
     launched_pids: Vec<u32>,
     clipboard_local: String,
     job: Arc<Job>,
-    profile_root: PathBuf,
-    owns_profiles: bool,
 }
 
 fn wide_nul(s: &str) -> Vec<u16> {
@@ -1132,9 +1138,8 @@ fn sandbox_worker(
         }
     };
 
-    let profile_root = crate::guard::temp_profile_root(&name);
-    let (job, owns_profiles) = match Job::create(&desktop_job_name(&name)) {
-        Ok((job, owner)) => (Arc::new(job), owner),
+    let job = match Job::create(&desktop_job_name(&name)) {
+        Ok((job, _)) => Arc::new(job),
         Err(e) => {
             unsafe {
                 let _ = CloseDesktop(hdesk);
@@ -1153,10 +1158,6 @@ fn sandbox_worker(
     }
 
     let _ = init_tx.send(Ok(job.clone()));
-    // Left behind by a previous owner that was killed. After the reply: it can take a while.
-    if owns_profiles {
-        let _ = std::fs::remove_dir_all(&profile_root);
-    }
 
     let mut state = WorkerState {
         name,
@@ -1172,8 +1173,6 @@ fn sandbox_worker(
         launched_pids: Vec::new(),
         clipboard_local: String::new(),
         job,
-        profile_root,
-        owns_profiles,
     };
 
     while let Ok(req) = rx.recv() {
@@ -1386,10 +1385,23 @@ fn sandbox_worker(
                     let _ = reply.send(Err(e));
                     continue;
                 }
+                // Posted keys carry no modifier state there: the page would get the bare letter.
+                if cls.starts_with("Chrome_")
+                    && vks.iter().any(|&v| v == VK_CONTROL || v == VK_MENU)
+                {
+                    let _ = reply.send(Err(anyhow!(
+                        "Ctrl and Alt shortcuts do not reach browser windows on the hidden desktop"
+                    )));
+                    continue;
+                }
+                // A browser turns the key into its character itself; a second one would put a
+                // stray tab into the next field.
+                let with_char = !cls.starts_with("Chrome_");
                 unsafe {
                     for &vk in &vks {
                         let _ = PostMessageW(target, WM_KEYDOWN, WPARAM(vk.0 as usize), LPARAM(0));
-                        if vk == VK_RETURN {
+                        if !with_char {
+                        } else if vk == VK_RETURN {
                             let _ = PostMessageW(target, WM_CHAR, WPARAM('\r' as usize), LPARAM(1));
                         } else if vk == VK_BACK {
                             let _ = PostMessageW(target, WM_CHAR, WPARAM(0x08), LPARAM(1));
@@ -1415,6 +1427,8 @@ fn sandbox_worker(
                         }
                     }
                 }
+                // Typed text is sent, not posted, and would overtake these keys.
+                std::thread::sleep(HOTKEY_SETTLE);
                 let _ = reply.send(Ok(format!("sandbox_post_hotkey({combo})")));
             }
             Req::Scroll {
@@ -1583,6 +1597,10 @@ fn sandbox_worker(
                     unsafe { SetWindowPos(HWND(hwnd as *mut _), HWND_TOP, x, y, w, h, flags) };
                 let _ = reply.send(res.map_err(|e| anyhow!("SetWindowPos failed: {e}")));
             }
+            Req::CloseBrowsers(reply) => {
+                close_browsers(&state);
+                let _ = reply.send(Ok(()));
+            }
             Req::Stop(reply) => {
                 let _ = reply.send(Ok(shut_down_processes(&mut state)));
                 break;
@@ -1607,7 +1625,8 @@ fn launch_process(
     cwd: Option<&str>,
     wait_window_ms: u64,
 ) -> Result<SandboxLaunchResult> {
-    let prepared = crate::guard::prepare(exe, args, cwd, &state.profile_root, true)?;
+    let profiles = crate::guard::agent_profile_root();
+    let prepared = crate::guard::prepare(exe, args, cwd, &profiles, true)?;
     let desktop_path = format!("WinSta0\\{}", state.name);
     let mut cmd_w = wide_nul(&prepared.command_line);
     let mut desktop_w = wide_nul(&desktop_path);
@@ -1703,8 +1722,8 @@ fn launch_process(
     }
 
     let mut notes = Vec::new();
-    if prepared.isolated_browser {
-        notes.push("temporary browser profile without the user's logins, removed on stop");
+    if prepared.agent_profile {
+        notes.push("agent browser profile: it keeps the logins the user made there");
     }
     if found_win.is_none() && wait_window_ms > 0 {
         notes.push("no window appeared on the hidden desktop: the program may still be starting, have no window, or have handed off to a copy running elsewhere");
@@ -1733,17 +1752,32 @@ fn shut_down_processes(state: &mut WorkerState) -> Vec<u32> {
     owners.dedup();
     terminated.extend(terminate_pids(&owners));
     state.launched_pids.clear();
-    if state.owns_profiles {
-        // Files stay locked for a moment after the browser processes are gone.
-        for _ in 0..20 {
-            if !state.profile_root.exists() || std::fs::remove_dir_all(&state.profile_root).is_ok()
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+    terminated
+}
+
+/// A browser that is killed loses its latest cookies, so ask its windows to close first.
+fn close_browsers(state: &WorkerState) {
+    let mut pids = Vec::new();
+    for w in enum_sandbox_windows(state.hdesk, state.focused_hwnd) {
+        if w.class_name.starts_with("Chrome_WidgetWin") || w.class_name == "MozillaWindowClass" {
+            let _ = unsafe { PostMessageW(HWND(w.hwnd as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            pids.push(w.pid);
         }
     }
-    terminated
+    pids.sort_unstable();
+    pids.dedup();
+    let deadline = Instant::now() + BROWSER_CLOSE_TIMEOUT;
+    for pid in pids {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                WaitForSingleObject(h, left);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
 }
 
 fn terminate_pids(pids: &[u32]) -> Vec<u32> {

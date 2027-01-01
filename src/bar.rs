@@ -4,7 +4,7 @@
 //! - Draggable header (status dot, mode toggle `Sandbox`/`Screen`, `View`, `EN`/`RU`, `×`)
 //! - Native Win32 text input (`EDIT`, full Cyrillic/Unicode + clipboard + Enter to run)
 //! - `Run`/`Stop` and `Say` (Windows SAPI5 TTS) buttons
-//! - Status / streaming reply line + double-Esc kill switch
+//! - Status / streaming reply line + emergency stop (Ctrl+Alt+Pause)
 //!
 //! Zero Python, zero Electron, zero autostart.
 
@@ -14,7 +14,6 @@ use serde_json::json;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -312,10 +311,14 @@ impl BarState {
         if prompt.is_empty() {
             return;
         }
-        self.ks.reset();
         {
             let mut st = self.shared.lock().unwrap();
             if st.busy {
+                return;
+            }
+            if self.ks.is_stopped() {
+                st.is_error = true;
+                st.status_text = self.lang.bar_stopped().to_string();
                 return;
             }
             st.busy = true;
@@ -337,7 +340,7 @@ impl BarState {
                 let local = parse_local_command(&prompt);
                 let result_text = match local {
                     Some(LocalAction::Stop) => {
-                        ks.trigger();
+                        ks.trigger("bar");
                         Ok("Stopped (Layer-0)".to_string())
                     }
                     Some(act) => Ok(format!("Layer-0: {act:?}")),
@@ -768,7 +771,7 @@ unsafe extern "system" fn bar_wnd_proc(
                     BarBtnId::Run => {
                         let busy = state.shared.lock().unwrap().busy;
                         if busy {
-                            state.ks.trigger();
+                            state.ks.trigger("bar button");
                             let mut st = state.shared.lock().unwrap();
                             st.status_text = state.lang.bar_stopped().to_string();
                         } else {
@@ -881,7 +884,7 @@ fn create_bar_window(lang: Lang, show: bool) -> Result<(HWND, HWND)> {
 
 pub fn run_bar(lang: Lang) -> Result<()> {
     let ks = KillSwitch::new();
-    let _esc = ks.start_double_esc_listener(Duration::from_millis(450));
+    ks.start_hotkey_listener();
     let (hwnd, edit_hwnd) = create_bar_window(lang, true)?;
     let mut state = Box::new(BarState::new(lang, ks));
     state.edit_hwnd = edit_hwnd;

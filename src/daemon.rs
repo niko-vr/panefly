@@ -39,7 +39,7 @@ pub fn run(idle_exit: bool) -> Result<()> {
     }
 
     let ks = KillSwitch::new();
-    let _esc = ks.start_double_esc_listener(Duration::from_millis(450));
+    ks.start_hotkey_listener();
     let state = Arc::new(State {
         ks,
         sandbox: Mutex::new(None),
@@ -156,15 +156,26 @@ fn handle(state: &State, val: &Value) -> Value {
     let x = int("x").unwrap_or(0) as i32;
     let y = int("y").unwrap_or(0) as i32;
 
-    match str_of("t").unwrap_or("") {
+    let kind = str_of("t").unwrap_or("");
+    // The viewer marks the user's own input, which an emergency stop does not block.
+    let by_user = val.get("user").and_then(|v| v.as_bool()) == Some(true);
+    let acting = matches!(
+        kind,
+        "sandbox_launch"
+            | "sandbox_adopt"
+            | "sandbox_click_xy"
+            | "sandbox_scroll"
+            | "sandbox_type_text"
+            | "sandbox_hotkey"
+    );
+    if acting && !by_user && state.ks.is_stopped() {
+        return fail(state.ks.refusal());
+    }
+    match kind {
         "ping" => json!({"ok": true, "stopped": state.ks.is_stopped()}),
         "stop" => {
-            state.ks.trigger();
+            state.ks.trigger("client");
             json!({"ok": true, "stopped": true})
-        }
-        "reset" => {
-            state.ks.reset();
-            json!({"ok": true, "stopped": false})
         }
         "monitors" => json!({"ok": true, "monitors": enumerate_monitors(), "vdd": probe_vdd()}),
         "tool" => {

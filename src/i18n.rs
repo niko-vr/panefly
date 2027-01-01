@@ -67,6 +67,26 @@ impl Lang {
         }
     }
 
+    pub fn stop_agents(self, stopped: bool) -> &'static str {
+        match (self, stopped) {
+            (Self::En, false) => "Stop agents",
+            (Self::En, true) => "Allow agents",
+            (Self::Ru, false) => "Стоп агентам",
+            (Self::Ru, true) => "Разрешить",
+        }
+    }
+
+    pub fn agents_stopped(self, reason: &str) -> String {
+        match self {
+            Self::En => format!(
+                "Agents are stopped ({reason}) · Allow agents button or Ctrl+Alt+Shift+Pause"
+            ),
+            Self::Ru => format!(
+                "Агенты остановлены ({reason}) · кнопка «Разрешить» или Ctrl+Alt+Shift+Pause"
+            ),
+        }
+    }
+
     pub fn refresh(self) -> &'static str {
         match self {
             Self::En => "Refresh",
@@ -177,8 +197,8 @@ impl Lang {
 
     pub fn bar_idle_hint(self) -> &'static str {
         match self {
-            Self::En => "Ready · Enter to run · double-Esc stops",
-            Self::Ru => "Готов · Enter — запуск · Esc×2 — стоп",
+            Self::En => "Ready · Enter to run · Ctrl+Alt+Pause stops",
+            Self::Ru => "Готов · Enter — запуск · Ctrl+Alt+Pause — стоп",
         }
     }
 
@@ -198,8 +218,8 @@ impl Lang {
 
     pub fn bar_stopped(self) -> &'static str {
         match self {
-            Self::En => "Stopped",
-            Self::Ru => "Остановлено",
+            Self::En => "Stopped · Ctrl+Alt+Shift+Pause resumes",
+            Self::Ru => "Стоп · снять: Ctrl+Alt+Shift+Pause",
         }
     }
 }

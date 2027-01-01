@@ -1,20 +1,25 @@
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+use std::sync::{Arc, Once};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_BACK, VK_CANCEL, VK_CONTROL, VK_MENU, VK_PAUSE, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-    IsWindowVisible,
+    CallNextHookEx, EnumWindows, GetClassNameW, GetMessageW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IsIconic, IsWindowVisible, SetWindowsHookExW, KBDLLHOOKSTRUCT, MSG,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
-/// Global emergency stop flag triggered by double-Esc (or programmatic stop).
+/// Emergency stop, shared by every panefly process through a flag file, so it holds until the
+/// user resumes, also across restarts.
 #[derive(Clone)]
 pub struct KillSwitch {
-    stopped: Arc<AtomicBool>,
-    armed: Arc<AtomicBool>,
-    last_trigger_ms: Arc<std::sync::atomic::AtomicU64>,
+    flag: Arc<PathBuf>,
+    /// Used when the flag file cannot be written.
+    local: Arc<AtomicBool>,
 }
 
 impl Default for KillSwitch {
@@ -23,84 +28,133 @@ impl Default for KillSwitch {
     }
 }
 
+const LLKHF_INJECTED_ANY: u32 = 0x10 | 0x02;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chord {
+    Stop,
+    Resume,
+}
+
+/// Ctrl+Alt+Pause (or Ctrl+Alt+Backspace, for keyboards without Pause) stops; adding Shift
+/// resumes, and only from a real key press, not one sent by a program.
+pub fn chord(vk: VIRTUAL_KEY, ctrl: bool, alt: bool, shift: bool, injected: bool) -> Option<Chord> {
+    // Windows reports Pause as Cancel while Ctrl is held.
+    if !(ctrl && alt) || ![VK_PAUSE, VK_CANCEL, VK_BACK].contains(&vk) {
+        return None;
+    }
+    match (shift, injected) {
+        (false, _) => Some(Chord::Stop),
+        (true, false) => Some(Chord::Resume),
+        (true, true) => None,
+    }
+}
+
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let message = wparam.0 as u32;
+    if code >= 0 && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) {
+        let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let down = |vk: VIRTUAL_KEY| (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0;
+        let injected = key.flags.0 & LLKHF_INJECTED_ANY != 0;
+        match chord(
+            VIRTUAL_KEY(key.vkCode as u16),
+            down(VK_CONTROL),
+            down(VK_MENU),
+            down(VK_SHIFT),
+            injected,
+        ) {
+            Some(Chord::Stop) => KillSwitch::new().trigger("hotkey"),
+            Some(Chord::Resume) => KillSwitch::new().resume(),
+            None => {}
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
 impl KillSwitch {
     pub fn new() -> Self {
+        Self::at(crate::config::app_data_dir().join("stopped"))
+    }
+
+    pub fn at(flag: PathBuf) -> Self {
         Self {
-            stopped: Arc::new(AtomicBool::new(false)),
-            armed: Arc::new(AtomicBool::new(true)),
-            last_trigger_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            flag: Arc::new(flag),
+            local: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        // An unreadable flag counts as stopped.
+        self.local.load(Ordering::Acquire) || self.flag.try_exists().unwrap_or(true)
     }
 
-    pub fn reset(&self) {
-        self.stopped.store(false, Ordering::Release);
-    }
-
-    pub fn trigger(&self) {
-        self.stopped.store(true, Ordering::Release);
-    }
-
-    pub fn disarm(&self) {
-        self.armed.store(false, Ordering::Release);
-    }
-
-    /// Spawn a lightweight background thread polling Esc key transitions at 2ms cadence.
-    /// Two Esc presses within `window` (default 450 ms) trigger immediate stop (<10 ms latency).
-    pub fn start_double_esc_listener(&self, window: Duration) -> std::thread::JoinHandle<()> {
-        let ks = self.clone();
-        std::thread::Builder::new()
-            .name("panefly-esc-watch".to_string())
-            .spawn(move || {
-                let mut was_down = false;
-                let mut last_press: Option<Instant> = None;
-                let start = Instant::now();
-                while ks.armed.load(Ordering::Acquire) {
-                    let down =
-                        unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16) & 0x8000 != 0 };
-                    let now = Instant::now();
-                    if update_double_press(down, &mut was_down, &mut last_press, now, window) {
-                        ks.trigger();
-                        ks.last_trigger_ms.store(
-                            now.duration_since(start).as_millis() as u64,
-                            Ordering::Release,
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            })
-            .expect("failed to spawn double-Esc listener thread")
-    }
-}
-
-/// Pure transition logic for double-Esc detection so it can be unit-tested without injecting global Esc.
-pub fn update_double_press(
-    down: bool,
-    was_down: &mut bool,
-    last_press: &mut Option<Instant>,
-    now: Instant,
-    window: Duration,
-) -> bool {
-    let mut triggered = false;
-    if down && !*was_down {
-        if let Some(prev) = *last_press {
-            if now.duration_since(prev) <= window {
-                triggered = true;
-                *last_press = None;
-            } else {
-                *last_press = Some(now);
-            }
-        } else {
-            *last_press = Some(now);
+    pub fn trigger(&self, source: &str) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(dir) = self.flag.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(self.flag.as_ref(), format!("{source}\n{now}")).is_err() {
+            self.local.store(true, Ordering::Release);
         }
     }
-    *was_down = down;
-    triggered
-}
 
+    /// For the user's own controls only; no tool or command offers it.
+    pub fn resume(&self) {
+        let _ = std::fs::remove_file(self.flag.as_ref());
+        self.local.store(false, Ordering::Release);
+    }
+
+    /// What stopped it and how long ago.
+    pub fn reason(&self) -> Option<String> {
+        if !self.is_stopped() {
+            return None;
+        }
+        let text = std::fs::read_to_string(self.flag.as_ref()).unwrap_or_default();
+        let mut lines = text.lines();
+        let source = lines.next().unwrap_or("unknown");
+        let minutes = lines
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .and_then(|at| {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+                Some(now.as_secs().saturating_sub(at) / 60)
+            })
+            .unwrap_or(0);
+        Some(format!("{source}, {minutes} min ago"))
+    }
+
+    pub fn refusal(&self) -> String {
+        format!(
+            "stopped by kill-switch ({}); only the user can resume: Ctrl+Alt+Shift+Pause or the viewer button",
+            self.reason().unwrap_or_default()
+        )
+    }
+
+    /// Watches the keyboard for the stop and resume chords while this process lives.
+    pub fn start_hotkey_listener(&self) {
+        static LISTENER: Once = Once::new();
+        LISTENER.call_once(|| {
+            let spawned = std::thread::Builder::new()
+                .name("panefly-stop-keys".to_string())
+                .spawn(|| unsafe {
+                    if let Err(e) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), None, 0)
+                    {
+                        eprintln!("emergency stop keys are not available: {e}");
+                        return;
+                    }
+                    // The hook is called from this message loop.
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                });
+            if let Err(e) = spawned {
+                eprintln!("emergency stop keys are not available: {e}");
+            }
+        });
+    }
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct BlackoutRect {
     pub hwnd: isize,
@@ -330,67 +384,28 @@ mod tests {
     }
 
     #[test]
-    fn test_double_esc_transition() {
-        let mut was_down = false;
-        let mut last_press = None;
-        let t0 = Instant::now();
-        let win = Duration::from_millis(450);
-        assert!(!update_double_press(
-            true,
-            &mut was_down,
-            &mut last_press,
-            t0,
-            win
-        ));
-        assert!(!update_double_press(
-            true,
-            &mut was_down,
-            &mut last_press,
-            t0 + Duration::from_millis(50),
-            win
-        ));
-        assert!(!update_double_press(
-            false,
-            &mut was_down,
-            &mut last_press,
-            t0 + Duration::from_millis(60),
-            win
-        ));
-        assert!(update_double_press(
-            true,
-            &mut was_down,
-            &mut last_press,
-            t0 + Duration::from_millis(200),
-            win
-        ));
-        assert!(!update_double_press(
-            false,
-            &mut was_down,
-            &mut last_press,
-            t0 + Duration::from_millis(210),
-            win
-        ));
-        // Slow press outside window must NOT trigger
-        assert!(!update_double_press(
-            true,
-            &mut was_down,
-            &mut last_press,
-            t0 + Duration::from_millis(300),
-            win
-        ));
-        assert!(!update_double_press(
-            false,
-            &mut was_down,
-            &mut last_press,
-            t0 + Duration::from_millis(310),
-            win
-        ));
-        assert!(!update_double_press(
-            true,
-            &mut was_down,
-            &mut last_press,
-            t0 + Duration::from_millis(900),
-            win
-        ));
+    fn stop_and_resume_chords() {
+        for key in [VK_PAUSE, VK_CANCEL, VK_BACK] {
+            assert_eq!(chord(key, true, true, false, false), Some(Chord::Stop));
+            assert_eq!(chord(key, true, true, false, true), Some(Chord::Stop));
+            assert_eq!(chord(key, true, true, true, false), Some(Chord::Resume));
+            assert_eq!(chord(key, true, true, true, true), None);
+        }
+        assert_eq!(chord(VK_BACK, true, false, false, false), None);
+        assert_eq!(chord(VK_SHIFT, true, true, false, false), None);
+    }
+
+    #[test]
+    fn stop_is_shared_and_lasts_until_resume() {
+        let dir = std::env::temp_dir().join(format!("panefly-stop-{}", std::process::id()));
+        let first = KillSwitch::at(dir.join("stopped"));
+        let second = KillSwitch::at(dir.join("stopped"));
+        assert!(!second.is_stopped());
+        first.trigger("test");
+        assert!(second.is_stopped());
+        assert!(second.refusal().contains("test, 0 min ago"));
+        second.resume();
+        assert!(!first.is_stopped());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

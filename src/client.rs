@@ -95,8 +95,12 @@ fn spawn_daemon() -> Result<()> {
             "{} daemon --idle-exit",
             crate::guard::quote(&exe.to_string_lossy())
         )));
+        // On the user's desktop even when the caller runs on a hidden one: the stop keys
+        // are read there.
+        let mut desktop = wide(std::ffi::OsStr::new("WinSta0\\Default"));
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
             ..Default::default()
         };
         let mut pi = PROCESS_INFORMATION::default();

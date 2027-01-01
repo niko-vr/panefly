@@ -48,6 +48,18 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("doctor");
 
+    // Commands that act on the screen obey the emergency stop too.
+    let acts = matches!(cmd, "press" | "type" | "hotkey")
+        || (cmd == "local"
+            && !matches!(
+                parse_local_command(&args[1..].join(" ")),
+                Some(LocalAction::Stop)
+            ));
+    let ks = KillSwitch::new();
+    if acts && ks.is_stopped() {
+        return Err(anyhow!(ks.refusal()));
+    }
+
     match cmd {
         "doctor" => cmd_doctor().await,
         "bench" => cmd_bench().await,
@@ -587,16 +599,19 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     }
 
     let ks = KillSwitch::new();
-    let _esc = ks.start_double_esc_listener(Duration::from_millis(450));
+    ks.start_hotkey_listener();
 
     // Check Layer 0 first
     if let Some(local) = parse_local_command(&goal) {
         if !guide_only {
+            if ks.is_stopped() && !matches!(local, LocalAction::Stop) {
+                return Err(anyhow!(ks.refusal()));
+            }
             match &local {
                 LocalAction::Scroll { delta_lines } => scroll(*delta_lines)?,
                 LocalAction::Hotkey { combo } => hotkey(combo)?,
                 LocalAction::TypeText { text } => type_unicode(text)?,
-                LocalAction::Stop => ks.trigger(),
+                LocalAction::Stop => ks.trigger("command"),
                 _ => {}
             }
         }
@@ -670,7 +685,6 @@ async fn cmd_run(args: &[String]) -> Result<()> {
         .await?;
 
     println!("{}", serde_json::to_string_pretty(&metrics)?);
-    ks.disarm();
     Ok(())
 }
 

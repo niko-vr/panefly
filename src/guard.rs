@@ -12,7 +12,7 @@ pub const CONSOLE_COMMAND: &str = "__console";
 #[derive(Debug)]
 pub struct Prepared {
     pub command_line: String,
-    pub isolated_browser: bool,
+    pub agent_profile: bool,
 }
 
 const CHROMIUM: [&str; 7] = [
@@ -51,21 +51,11 @@ const SINGLE_INSTANCE: [&str; 22] = [
     "opera",
 ];
 
-/// Temporary browser profiles of one hidden desktop; removed when the desktop is stopped.
-pub fn temp_profile_root(desktop: &str) -> PathBuf {
-    let safe: String = desktop
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    crate::config::app_data_dir().join("agent-temp").join(safe)
+/// Browser profiles of the agent, separate from the user's own. They persist: a login made
+/// there stays until the folder is removed.
+pub fn agent_profile_root() -> PathBuf {
+    crate::config::app_data_dir().join("browser-profiles")
 }
-
 pub fn quote(arg: &str) -> String {
     if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
         return arg.to_string();
@@ -292,6 +282,12 @@ pub fn prepare(
             "refused: operguard asks the user for permission and its window must stay on his real screen; run it without panefly"
         ));
     }
+    // The shared viewer would be capturing itself and hang the desktop.
+    if stem == "panefly" && joined.contains("view") && !joined.contains("--standalone") {
+        return Err(anyhow!(
+            "refused: the viewer belongs on the user's screen; run it there, only when he asks"
+        ));
+    }
     if stem == "explorer" {
         return Err(anyhow!(
             "refused: explorer.exe passes windows to the shell on the user's screen"
@@ -318,18 +314,20 @@ pub fn prepare(
     }
 
     let yandex = stem == "browser" && program.to_ascii_lowercase().contains("yandex");
-    let mut isolated_browser = false;
-    if yandex || CHROMIUM.contains(&stem.as_str()) {
-        if !own_profile_dir(&args, cwd)? {
-            let dir = profile_root.join(stem.trim_end_matches("_proxy"));
-            std::fs::create_dir_all(&dir)?;
-            args.insert(0, format!("--user-data-dir={}", dir.display()));
-            args.insert(1, "--no-first-run".to_string());
-            args.insert(2, "--no-default-browser-check".to_string());
-            isolated_browser = true;
-        }
-    } else if stem == "firefox" || stem == "librewolf" {
-        let mut own_dir = false;
+    let mut agent_profile = false;
+    let chromium = yandex || CHROMIUM.contains(&stem.as_str());
+    let firefox = stem == "firefox" || stem == "librewolf";
+    // A debugging port hands every local program the logins kept in the agent profile.
+    let debugging = (chromium || firefox)
+        && args.iter().any(|a| {
+            switch(a.trim()).is_some_and(|(name, _)| {
+                name.starts_with("remote-debugging") || name == "start-debugger-server"
+            })
+        });
+    let own_dir = if chromium {
+        own_profile_dir(&args, cwd)?
+    } else if firefox {
+        let mut own = None;
         for (i, a) in args.iter().enumerate() {
             let Some((name, value)) = switch(a.trim()) else {
                 continue;
@@ -340,23 +338,44 @@ pub fn prepare(
                 ));
             }
             if name == "profile" {
-                let value = value.or_else(|| args.get(i + 1).map(|s| s.as_str()));
-                check_profile_dir(value.unwrap_or(""), cwd)?;
-                own_dir = true;
+                let value = value
+                    .or_else(|| args.get(i + 1).map(|s| s.as_str()))
+                    .unwrap_or("");
+                check_profile_dir(value, cwd)?;
+                own = Some(value.to_string());
             }
         }
-        if !own_dir {
-            let dir = profile_root.join(&stem);
-            std::fs::create_dir_all(&dir)?;
+        own
+    } else {
+        None
+    };
+    let shares_logins = own_dir
+        .as_deref()
+        .is_none_or(|d| within(&normalized(Path::new(d)), profile_root));
+    if debugging && shares_logins {
+        return Err(anyhow!(
+            "refused: no remote debugging on the agent profile, which keeps the user's logins; pass your own --user-data-dir (Firefox: -profile)"
+        ));
+    }
+
+    if (chromium || firefox) && own_dir.is_none() {
+        let dir = profile_root.join(stem.trim_end_matches("_proxy"));
+        std::fs::create_dir_all(&dir)?;
+        if chromium {
+            args.insert(0, format!("--user-data-dir={}", dir.display()));
+            args.insert(1, "--no-first-run".to_string());
+            args.insert(2, "--no-default-browser-check".to_string());
+        } else {
             args.insert(0, "-no-remote".to_string());
             args.insert(1, "-profile".to_string());
             args.insert(2, dir.to_string_lossy().into_owned());
-            isolated_browser = true;
         }
+        agent_profile = true;
+    } else if chromium || firefox {
     } else if SINGLE_INSTANCE.contains(&stem.as_str()) {
         // Only these are known to start a separate copy for a separate data directory.
         let separable = matches!(stem.as_str(), "code" | "code - insiders" | "cursor");
-        if !(separable && own_profile_dir(&args, cwd)?) {
+        if !(separable && own_profile_dir(&args, cwd)?.is_some()) {
             return Err(anyhow!(
                 "refused: '{stem}' hands new windows to the copy running on the user's screen"
             ));
@@ -390,25 +409,25 @@ pub fn prepare(
     }
     Ok(Prepared {
         command_line,
-        isolated_browser,
+        agent_profile,
     })
 }
 
-/// True if a `--user-data-dir` is given that is safe to use.
-fn own_profile_dir(args: &[String], cwd: Option<&str>) -> Result<bool> {
-    let mut own = false;
+/// The `--user-data-dir` given by the caller, once checked to be safe to use.
+fn own_profile_dir(args: &[String], cwd: Option<&str>) -> Result<Option<String>> {
+    let mut own = None;
     // Browsers ignore switches after a bare `--`.
     for a in args.iter().map(|a| a.trim()).take_while(|a| *a != "--") {
         if let Some((name, value)) = switch(a) {
             if name == "user-data-dir" {
-                check_profile_dir(value.unwrap_or(""), cwd)?;
-                own = true;
+                let value = value.unwrap_or("");
+                check_profile_dir(value, cwd)?;
+                own = Some(value.to_string());
             }
         }
     }
     Ok(own)
 }
-
 /// `start chrome`, `Start-Process https://...`, `chrome.exe` as a command. Only what can be
 /// read from the command line: scripts and encoded commands are not inspected.
 fn opens_browser(args: &[String]) -> bool {
@@ -485,9 +504,9 @@ mod tests {
     }
 
     #[test]
-    fn chromium_gets_a_temporary_profile() {
+    fn chromium_gets_the_agent_profile() {
         let p = run("C:\\nowhere\\chrome.exe", &["https://example.com"]).unwrap();
-        assert!(p.isolated_browser);
+        assert!(p.agent_profile);
         assert!(p.command_line.contains("--user-data-dir="));
         assert!(p.command_line.contains("panefly-guard-test"));
     }
@@ -508,6 +527,19 @@ mod tests {
     }
 
     #[test]
+    fn no_remote_debugging_on_the_agent_profile() {
+        let chrome = "C:\\nowhere\\chrome.exe";
+        assert!(run(chrome, &["--remote-debugging-port=9222"]).is_err());
+        let agent = format!("--user-data-dir={}", root().join("chrome").display());
+        assert!(run(chrome, &["--remote-debugging-pipe", &agent]).is_err());
+        assert!(run(
+            chrome,
+            &["--remote-debugging-port=9222", "--user-data-dir=C:\\x"]
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn handoff_targets_are_refused() {
         for exe in [
             "explorer.exe",
@@ -519,6 +551,7 @@ mod tests {
             assert!(run(exe, &[]).is_err(), "{exe} must be refused");
         }
         assert!(run("cmd.exe", &["/c", "operguard request --reason x"]).is_err());
+        assert!(run("C:\\x\\panefly.exe", &["sandbox", "view"]).is_err());
     }
 
     #[test]
@@ -561,7 +594,7 @@ mod tests {
         assert!(run("cmd.exe", &["/c", "& 'C:\\x\\operguard.exe' request"]).is_err());
         assert!(run("C:\\nowhere\\Telegram.exe", &["--user-data-dir=C:\\x"]).is_err());
         let p = run("C:\\nowhere\\chrome.exe", &["--", "--user-data-dir=C:\\x"]).unwrap();
-        assert!(p.isolated_browser);
+        assert!(p.agent_profile);
     }
 
     #[test]

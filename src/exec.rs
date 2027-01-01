@@ -21,6 +21,7 @@ use windows::Win32::System::Threading::{
 use crate::client::Client;
 use crate::host::DEFAULT_DESKTOP;
 use crate::job::{Job, EXEC_JOB_PREFIX};
+use crate::safety::KillSwitch;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -66,6 +67,10 @@ pub fn run(command: &[String]) -> Result<i32> {
         .split_first()
         .ok_or_else(|| anyhow!("usage: panefly sandbox exec -- <program> [args...]"))?;
 
+    let ks = KillSwitch::new();
+    if ks.is_stopped() {
+        return Err(anyhow!(ks.refusal()));
+    }
     let mut daemon = Client::connect_or_spawn()?;
     let started = daemon.request(&json!({"t": "sandbox_start"}))?;
     if started.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -76,13 +81,8 @@ pub fn run(command: &[String]) -> Result<i32> {
         .unwrap_or(DEFAULT_DESKTOP)
         .to_string();
 
-    let prepared = crate::guard::prepare(
-        exe,
-        args,
-        None,
-        &crate::guard::temp_profile_root(&desktop),
-        false,
-    )?;
+    let prepared =
+        crate::guard::prepare(exe, args, None, &crate::guard::agent_profile_root(), false)?;
     let mut cmd_w = wide(&prepared.command_line);
     let mut desktop_w = wide(&format!("WinSta0\\{desktop}"));
 

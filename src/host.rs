@@ -4,7 +4,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
-use crate::safety::{redact_secrets, requires_human_confirm};
+use crate::safety::{redact_secrets, requires_human_confirm, KillSwitch};
 use crate::sandbox::Sandbox;
 use crate::uia::format_elements_compact;
 
@@ -32,7 +32,25 @@ pub fn ensure_started(slot: &mut Option<Sandbox>) -> anyhow::Result<&Sandbox> {
         .ok_or_else(|| anyhow::anyhow!("hidden desktop is not running"))
 }
 
+/// Tools that change something on the desktop; refused after an emergency stop.
+pub fn acts(name: &str) -> bool {
+    matches!(
+        name,
+        "sandbox_launch"
+            | "sandbox_click_element"
+            | "sandbox_click_xy"
+            | "sandbox_scroll"
+            | "sandbox_set_value"
+            | "sandbox_type_text"
+            | "sandbox_hotkey"
+    )
+}
+
 pub fn run_tool(sandbox: &Mutex<Option<Sandbox>>, name: &str, args: &Value) -> Value {
+    let ks = KillSwitch::new();
+    if acts(name) && ks.is_stopped() {
+        return text_err(ks.refusal());
+    }
     match name {
         "sandbox_start" => {
             let dname = args

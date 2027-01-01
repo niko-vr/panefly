@@ -13,7 +13,7 @@ use crate::capture::capture_once;
 use crate::client::Client;
 use crate::config::Config;
 use crate::display::{enumerate_monitors, init_dpi_v2, probe_vdd};
-use crate::host::{run_tool, text_err, text_ok};
+use crate::host::{acts, run_tool, text_err, text_ok};
 use crate::input::{click_xy, hotkey, scroll, type_unicode};
 use crate::overlay::show_guide_circle;
 use crate::router::{parse_local_command, LocalAction};
@@ -26,7 +26,7 @@ use crate::uia::{
 pub async fn run_stdio_mcp() -> Result<()> {
     init_dpi_v2();
     let ks = KillSwitch::new();
-    let _esc_guard = ks.start_double_esc_listener(Duration::from_millis(450));
+    ks.start_hotkey_listener();
     let config = Config::load();
 
     let stdin = io::stdin();
@@ -105,7 +105,6 @@ pub async fn run_stdio_mcp() -> Result<()> {
         stdout.flush()?;
     }
 
-    ks.disarm();
     Ok(())
 }
 
@@ -253,13 +252,8 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "stop_agent",
-            "description": "Trigger or reset the emergency stop kill-switch.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "reset": { "type": "boolean", "default": false }
-                }
-            }
+            "description": "Trigger the emergency stop: every panefly agent stops acting until the user resumes. It cannot be reset by a tool.",
+            "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "sandbox_start",
@@ -280,7 +274,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "sandbox_launch",
-            "description": "Open a program or an http(s) URL on the hidden agent desktop shared by all agents (starts it if needed; invisible to the user, cannot steal focus). Browsers get a temporary profile without the user's logins.",
+            "description": "Open a program or an http(s) URL on the hidden agent desktop shared by all agents (starts it if needed; invisible to the user, cannot steal focus). Browsers use a separate agent profile that keeps the logins the user made there; their own profile is never used.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -475,12 +469,10 @@ async fn handle_tool(name: &str, args: &Value, config: &Config, ks: &KillSwitch)
         }
         "stop_agent" => {
             if args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false) {
-                ks.reset();
-                text_ok("kill-switch reset".to_string())
-            } else {
-                ks.trigger();
-                text_ok("kill-switch triggered".to_string())
+                return text_err(ks.refusal());
             }
+            ks.trigger("agent");
+            text_ok("kill-switch triggered; only the user can resume".to_string())
         }
         "screen_capture" => {
             let idx = args
@@ -545,7 +537,7 @@ async fn handle_tool(name: &str, args: &Value, config: &Config, ks: &KillSwitch)
         }
         "click_element" => {
             if ks.is_stopped() {
-                return text_err("stopped by kill-switch".to_string());
+                return text_err(ks.refusal());
             }
             let hwnd = match args.get("hwnd").and_then(|v| v.as_i64()) {
                 Some(h) => h as isize,
@@ -568,7 +560,7 @@ async fn handle_tool(name: &str, args: &Value, config: &Config, ks: &KillSwitch)
         }
         "set_value" => {
             if ks.is_stopped() {
-                return text_err("stopped by kill-switch".to_string());
+                return text_err(ks.refusal());
             }
             let hwnd = match args.get("hwnd").and_then(|v| v.as_i64()) {
                 Some(h) => h as isize,
@@ -589,7 +581,7 @@ async fn handle_tool(name: &str, args: &Value, config: &Config, ks: &KillSwitch)
         }
         "click_xy" => {
             if ks.is_stopped() {
-                return text_err("stopped by kill-switch".to_string());
+                return text_err(ks.refusal());
             }
             let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -609,7 +601,7 @@ async fn handle_tool(name: &str, args: &Value, config: &Config, ks: &KillSwitch)
         }
         "type_text" => {
             if ks.is_stopped() {
-                return text_err("stopped by kill-switch".to_string());
+                return text_err(ks.refusal());
             }
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             match type_unicode(text) {
@@ -619,7 +611,7 @@ async fn handle_tool(name: &str, args: &Value, config: &Config, ks: &KillSwitch)
         }
         "hotkey" => {
             if ks.is_stopped() {
-                return text_err("stopped by kill-switch".to_string());
+                return text_err(ks.refusal());
             }
             let combo = args.get("combo").and_then(|v| v.as_str()).unwrap_or("");
             match hotkey(combo) {
@@ -629,7 +621,7 @@ async fn handle_tool(name: &str, args: &Value, config: &Config, ks: &KillSwitch)
         }
         "scroll" => {
             if ks.is_stopped() {
-                return text_err("stopped by kill-switch".to_string());
+                return text_err(ks.refusal());
             }
             let delta = args
                 .get("delta_lines")
@@ -656,9 +648,17 @@ async fn handle_tool(name: &str, args: &Value, config: &Config, ks: &KillSwitch)
         }
         "local_command" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            match parse_local_command(cmd) {
+            let action = parse_local_command(cmd);
+            let harmless = matches!(
+                action,
+                None | Some(LocalAction::Stop) | Some(LocalAction::ClearOverlay)
+            );
+            if !harmless && ks.is_stopped() {
+                return text_err(ks.refusal());
+            }
+            match action {
                 Some(LocalAction::Stop) => {
-                    ks.trigger();
+                    ks.trigger("agent");
                     text_ok("stopped".to_string())
                 }
                 Some(LocalAction::ClearOverlay) => text_ok("overlay cleared".to_string()),
@@ -757,17 +757,8 @@ async fn handle_tool(name: &str, args: &Value, config: &Config, ks: &KillSwitch)
             }
         }
         name if name.starts_with("sandbox_") => {
-            let acts = matches!(
-                name,
-                "sandbox_click_element"
-                    | "sandbox_click_xy"
-                    | "sandbox_scroll"
-                    | "sandbox_set_value"
-                    | "sandbox_type_text"
-                    | "sandbox_hotkey"
-            );
-            if acts && ks.is_stopped() {
-                return text_err("stopped by kill-switch".to_string());
+            if acts(name) && ks.is_stopped() {
+                return text_err(ks.refusal());
             }
             shared_desktop_tool(name, args)
         }
