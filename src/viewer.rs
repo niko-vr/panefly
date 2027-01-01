@@ -131,11 +131,16 @@ pub trait ViewerBackend {
 
 pub struct LocalBackend {
     sandbox: Sandbox,
+    /// A viewer on a hidden desktop is operated by agents, so its input counts as theirs.
+    by_user: bool,
 }
 
 impl LocalBackend {
     pub fn new(sandbox: Sandbox) -> Self {
-        Self { sandbox }
+        Self {
+            sandbox,
+            by_user: crate::shell::on_users_desktop(),
+        }
     }
 }
 
@@ -162,7 +167,7 @@ impl ViewerBackend for LocalBackend {
     fn click_xy(&mut self, x: i32, y: i32, button: &str, clicks: u32) -> Result<()> {
         let _ = self
             .sandbox
-            .acting(true, |s| s.click_xy(x, y, button, clicks))?;
+            .acting(self.by_user, |s| s.click_xy(x, y, button, clicks))?;
         Ok(())
     }
 
@@ -174,22 +179,26 @@ impl ViewerBackend for LocalBackend {
     fn scroll(&mut self, delta_lines: i32, x: i32, y: i32) -> Result<()> {
         let _ = self
             .sandbox
-            .acting(true, |s| s.scroll(delta_lines, Some(x), Some(y)))?;
+            .acting(self.by_user, |s| s.scroll(delta_lines, Some(x), Some(y)))?;
         Ok(())
     }
 
     fn type_text(&mut self, text: &str) -> Result<()> {
-        let _ = self.sandbox.acting(true, |s| s.type_text(text, None))?;
+        let _ = self
+            .sandbox
+            .acting(self.by_user, |s| s.type_text(text, None))?;
         Ok(())
     }
 
     fn hotkey(&mut self, combo: &str) -> Result<()> {
-        let _ = self.sandbox.acting(true, |s| s.hotkey(combo, None))?;
+        let _ = self
+            .sandbox
+            .acting(self.by_user, |s| s.hotkey(combo, None))?;
         Ok(())
     }
 
     fn launch(&mut self, exe: &str, args: &[String]) -> Result<bool> {
-        let started = self.sandbox.acting(true, |s| {
+        let started = self.sandbox.acting(self.by_user, |s| {
             s.launch(exe.to_string(), args.to_vec(), home_dir(), 1500)
         })?;
         Ok(started.hwnd.is_some())
@@ -198,12 +207,14 @@ impl ViewerBackend for LocalBackend {
 
 pub struct DaemonBackend {
     client: Option<Client>,
+    by_user: bool,
 }
 
 impl DaemonBackend {
     fn new(client: Client) -> Self {
         Self {
             client: Some(client),
+            by_user: crate::shell::on_users_desktop(),
         }
     }
 
@@ -277,7 +288,7 @@ impl ViewerBackend for DaemonBackend {
     fn click_xy(&mut self, x: i32, y: i32, button: &str, clicks: u32) -> Result<()> {
         let _ = self.rpc(json!({
             "t": "sandbox_click_xy",
-            "user": true,
+            "user": self.by_user,
             "x": x,
             "y": y,
             "button": button,
@@ -298,7 +309,7 @@ impl ViewerBackend for DaemonBackend {
     fn scroll(&mut self, delta_lines: i32, x: i32, y: i32) -> Result<()> {
         let _ = self.rpc(json!({
             "t": "sandbox_scroll",
-            "user": true,
+            "user": self.by_user,
             "delta_lines": delta_lines,
             "x": x,
             "y": y
@@ -309,7 +320,7 @@ impl ViewerBackend for DaemonBackend {
     fn type_text(&mut self, text: &str) -> Result<()> {
         let _ = self.rpc(json!({
             "t": "sandbox_type_text",
-            "user": true,
+            "user": self.by_user,
             "text": text
         }))?;
         Ok(())
@@ -318,7 +329,7 @@ impl ViewerBackend for DaemonBackend {
     fn hotkey(&mut self, combo: &str) -> Result<()> {
         let _ = self.rpc(json!({
             "t": "sandbox_hotkey",
-            "user": true,
+            "user": self.by_user,
             "combo": combo
         }))?;
         Ok(())
@@ -327,7 +338,7 @@ impl ViewerBackend for DaemonBackend {
     fn launch(&mut self, exe: &str, args: &[String]) -> Result<bool> {
         let resp = self.rpc(json!({
             "t": "sandbox_launch",
-            "user": true,
+            "user": self.by_user,
             "exe": exe,
             "args": args,
             "cwd": home_dir(),
@@ -1246,7 +1257,9 @@ unsafe extern "system" fn wnd_proc(
                         BtnId::Stop => {
                             // Never resumes unless the button offered it.
                             if state.shown_stopped {
-                                state.ks.resume();
+                                if crate::shell::on_users_desktop() {
+                                    state.ks.resume();
+                                }
                             } else {
                                 state.ks.trigger("viewer button");
                             }
@@ -1333,7 +1346,9 @@ unsafe extern "system" fn wnd_proc(
                 // Paste means the user's clipboard here, which the hidden desktop cannot reach
                 // by key messages.
                 let sent = if combo == "ctrl+v" {
-                    clipboard_text(hwnd).map_or(Ok(()), |text| state.backend.type_text(&text))
+                    clipboard_text(hwnd)
+                        .filter(|_| crate::shell::on_users_desktop())
+                        .map_or(Ok(()), |text| state.backend.type_text(&text))
                 } else {
                     state.backend.hotkey(combo)
                 };
@@ -1420,6 +1435,13 @@ pub fn run_viewer(
     if !standalone && launch_exe.is_none() && crate::tray::focus_viewer() {
         return Ok(());
     }
+    // Two quick clicks must not open two viewers.
+    if !standalone
+        && crate::shell::on_users_desktop()
+        && !crate::shell::claim("Local\\panefly-viewer")
+    {
+        return hand_over(launch_exe);
+    }
     let backend: Box<dyn ViewerBackend> = if standalone {
         let sb = Sandbox::start(desktop_name, width, height)?;
         if let Some(exe) = launch_exe {
@@ -1493,6 +1515,26 @@ pub fn run_viewer(
 
     drop(state);
     Ok(())
+}
+
+/// Another viewer is open or opening: passes it what was asked for and brings it to the front.
+fn hand_over(launch_exe: Option<&str>) -> Result<()> {
+    if let Some(exe) = launch_exe {
+        let mut daemon = DaemonBackend::new(Client::connect_or_spawn()?);
+        daemon.rpc(json!({
+            "t": "sandbox_launch",
+            "exe": exe,
+            "cwd": std::env::current_dir().ok(),
+            "wait_ms": 3000
+        }))?;
+    }
+    for _ in 0..100 {
+        if crate::tray::focus_viewer() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(anyhow!("another viewer is starting but shows no window"))
 }
 
 fn smoke_desktop(lang: Lang) -> Result<Sandbox> {

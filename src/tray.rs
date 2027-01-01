@@ -13,8 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, IsIconic, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, GWLP_USERDATA,
-    HICON, LR_DEFAULTCOLOR, MF_STRING, MSG, SW_RESTORE, TPM_NONOTIFY, TPM_RETURNCMD,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindowAsync, TrackPopupMenu,
+    GWLP_USERDATA, HICON, LR_DEFAULTCOLOR, MF_STRING, MSG, SW_RESTORE, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
@@ -43,6 +43,8 @@ struct Tray {
     taskbar_created: u32,
     busy: bool,
     stopped: bool,
+    /// Normal and stopped.
+    icons: [HICON; 2],
 }
 
 pub fn spawn(hooks: Hooks) {
@@ -71,7 +73,7 @@ pub fn focus_viewer() -> bool {
             return false;
         };
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
         true
@@ -127,7 +129,7 @@ impl Tray {
         let mut data = base_data(hwnd);
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
-        data.hIcon = icon(self.stopped);
+        data.hIcon = self.icons[usize::from(self.stopped)];
         copy_into(&mut data.szTip, self.lang.tray_tip(self.stopped));
         if balloon {
             data.uFlags |= NIF_INFO;
@@ -146,11 +148,11 @@ impl Tray {
         let started = busy
             && !self.busy
             && unsafe { FindWindowW(w!("PaneflySandboxViewer"), PCWSTR::null()).is_err() };
-        let changed = stopped != self.stopped;
         self.busy = busy;
         self.stopped = stopped;
-        if started || changed {
-            self.show(hwnd, false, started);
+        // Updating also notices a lost icon: Explorer may restart while the menu is open.
+        if !self.show(hwnd, false, started) {
+            self.show(hwnd, true, false);
         }
     }
 
@@ -262,6 +264,7 @@ fn run(hooks: Hooks) -> windows::core::Result<()> {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             busy: false,
             stopped: false,
+            icons: [icon(false), icon(true)],
         });
         tray.stopped = tray.ks.is_stopped();
         TRAY_WINDOW.store(hwnd.0 as isize, Ordering::SeqCst);

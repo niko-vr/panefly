@@ -176,11 +176,48 @@ fn is_console_program(path: &Path) -> bool {
     matches!(read(), Ok(3))
 }
 
-/// The only switches passed to a browser on the agent profile. Anything else could copy the
-/// user's logins out: debugging ports, network logs, extensions, proxies.
 /// Store apps (and their aliases) refuse the desktop's job and may open elsewhere.
 fn is_packaged(program: &str) -> bool {
-    program.to_ascii_lowercase().contains("\\windowsapps\\")
+    program
+        .to_ascii_lowercase()
+        .replace('/', "\\")
+        .contains("\\windowsapps\\")
+}
+
+/// Windows names these for documents it opens itself, possibly on the user's screen.
+fn is_broker(program: &str) -> bool {
+    let name = program.rsplit(['\\', '/']).next().unwrap_or(program);
+    let stem = name.to_ascii_lowercase();
+    let stem = stem.strip_suffix(".exe").unwrap_or(&stem);
+    matches!(
+        stem,
+        "launchwinapp" | "openwith" | "rundll32" | "dllhost" | "explorer"
+    )
+}
+
+/// The app a Squirrel updater (`Update.exe --processStart App.exe`) is asked to start.
+fn squirrel_target(args: &[String]) -> Option<String> {
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        let a = a.trim();
+        let name = a.trim_start_matches(['-', '/']);
+        if name.len() == a.len() {
+            continue;
+        }
+        let (name, value) = match name.split_once(['=', ':']) {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (name, None),
+        };
+        if name.eq_ignore_ascii_case("processStart")
+            || name.eq_ignore_ascii_case("processStartAndWait")
+        {
+            let target = value.or_else(|| args.next().cloned())?;
+            let target = target.trim().trim_matches('"').to_ascii_lowercase();
+            let file = target.rsplit(['\\', '/']).next().unwrap_or(&target);
+            return Some(file.strip_suffix(".exe").unwrap_or(file).to_string());
+        }
+    }
+    None
 }
 
 /// Windows opens many documents with Store apps; these desktop programs can show them instead.
@@ -364,7 +401,7 @@ pub fn prepare(
     if let Some(file) = resolved.clone() {
         if !has_extension(&file, &["exe", "com", "cmd", "bat"]) {
             let program = match crate::shell::associated_program(&file) {
-                Some(program) if !is_packaged(&program) => program,
+                Some(program) if !is_packaged(&program) && !is_broker(&program) => program,
                 _ => stand_in(&file)?,
             };
             args.insert(0, file.to_string_lossy().into_owned());
@@ -384,6 +421,8 @@ pub fn prepare(
         .or_else(|| stem.strip_suffix(".bat"))
         .unwrap_or(&stem)
         .to_string();
+    let started = squirrel_target(&args);
+    let stem = started.clone().unwrap_or(stem);
     let program = resolved
         .as_deref()
         .map(|p| p.to_string_lossy().into_owned())
@@ -402,7 +441,7 @@ pub fn prepare(
             "refused: the viewer belongs on the user's screen; run it there, only when he asks"
         ));
     }
-    if stem == "explorer" {
+    if matches!(stem.as_str(), "explorer" | "openwith" | "launchwinapp") {
         return Err(anyhow!(
             "refused: explorer.exe passes windows to the shell on the user's screen"
         ));
@@ -473,7 +512,7 @@ pub fn prepare(
         }
         agent_profile = true;
     } else if chromium || firefox {
-    } else if SINGLE_INSTANCE.contains(&stem.as_str()) {
+    } else if started.is_some() || SINGLE_INSTANCE.contains(&stem.as_str()) {
         // Only these are known to start a separate copy for a separate data directory.
         let separable = matches!(stem.as_str(), "code" | "code - insiders" | "cursor");
         // The user may start their own app here while it is not running on their screen.
@@ -795,6 +834,23 @@ mod tests {
         }
         assert!(run("cmd.exe", &["/c", "operguard request --reason x"]).is_err());
         assert!(run("C:\\x\\panefly.exe", &["sandbox", "view"]).is_err());
+    }
+
+    #[test]
+    fn updater_stubs_brokers_and_slashes_are_seen_through() {
+        for args in [
+            &["--processStart", "Discord.exe"][..],
+            &["--processStart=slack.exe"],
+            &["/processStartAndWait:Teams.exe"],
+        ] {
+            assert!(run("C:\\Apps\\Update.exe", args).is_err(), "{args:?}");
+        }
+        assert!(is_packaged(
+            "C:/Users/x/AppData/Local/Microsoft/WindowsApps/a.exe"
+        ));
+        assert!(is_broker("C:\\Windows\\System32\\OpenWith.exe"));
+        assert!(!is_broker("C:\\Windows\\System32\\notepad.exe"));
+        assert!(run("OpenWith.exe", &[]).is_err());
     }
 
     #[test]

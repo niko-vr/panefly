@@ -64,8 +64,7 @@ pub fn run(idle_exit: bool) -> Result<()> {
                 let Some(s) = guard.as_ref() else {
                     return Some(false);
                 };
-                let st = s.status().ok()?;
-                Some(st.process_count > 0 || st.window_count > 0)
+                Some(s.process_count() > 0)
             }),
             close_all: Box::new(move || {
                 if let Some(s) = close.sandbox.lock().unwrap().take() {

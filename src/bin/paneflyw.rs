@@ -5,8 +5,8 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 use windows::core::{w, PCWSTR};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow,
-    MB_ICONERROR, SW_RESTORE,
+    AllowSetForegroundWindow, FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow,
+    ShowWindowAsync, MB_ICONERROR, SW_RESTORE,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -15,7 +15,7 @@ fn main() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("PaneflySandboxViewer"), PCWSTR::null()) {
             if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
             }
             let _ = SetForegroundWindow(hwnd);
             return;

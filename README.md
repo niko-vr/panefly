@@ -40,7 +40,7 @@ Grab `panefly-v0.2.0-windows-x64.zip` from [Releases](https://github.com/niko-vr
 
 While the daemon runs it keeps a tray icon. When programs appear on the hidden desktop and no viewer is open, it shows a notification; nothing opens by itself. Click the icon or the notification to see the screen; the menu also stops the agents or closes everything there. Set `PANEFLY_NO_TRAY` to run without the icon.
 
-The second row of the viewer opens things on the hidden desktop: type a program, file, web address or command line and press `Enter`, pick a file with `File…`, drop files on the window, or press `Browser`. Store apps, Windows Terminal and Explorer windows cannot open there. A document that Windows would open in a Store app goes to Notepad or a browser instead. An app that keeps a single copy can be opened from the viewer only while it is not already running.
+The second row of the viewer opens things on the hidden desktop: type a program, file, web address or command line and press `Enter`, pick a file with `File…`, drop files on the window, or press `Browser`. Store apps, Windows Terminal and Explorer windows cannot open there. A document that Windows would open in a Store app goes to Notepad or a browser instead. An app that keeps a single copy can be opened from the viewer only while it is not already running. A viewer that is itself running on a hidden desktop is operated by agents, so it follows their rules and cannot resume them.
 
 ## Emergency stop
 
@@ -132,7 +132,8 @@ cargo build --release
 
 ## Verified (2027-01-02, run bar and tray, debug build, unreleased)
 
-- `cargo test` 30/30.
+- `cargo test` 31/31.
+- In a viewer running on the hidden desktop, an app that only the user may open was refused.
 - With the viewer itself running on the hidden desktop: a program name, a `.txt` path, a shortcut with arguments, the `File…` button and the `Browser` button opened what was asked, and the title bar close button closed a window.
 - The daemon added its tray icon.
 - Not checked: clicking the tray icon and its menu, how the notification looks, drag and drop.

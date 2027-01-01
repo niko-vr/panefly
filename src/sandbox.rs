@@ -297,6 +297,11 @@ impl Sandbox {
         Ok(status)
     }
 
+    /// Processes on the desktop, counted without asking the worker, which may be hung.
+    pub fn process_count(&self) -> usize {
+        self.job.pids().len() + self.exec_jobs.iter().map(|j| j.pids().len()).sum::<usize>()
+    }
+
     /// Takes over the job of a command started by another process, so that stop ends it too.
     pub fn adopt(&mut self, job: Job) {
         self.exec_jobs.retain(|j| !j.pids().is_empty());

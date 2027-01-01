@@ -3,7 +3,9 @@
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HLOCAL};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED, STGM_READ,
@@ -11,6 +13,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::StationsAndDesktops::{
+    GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, CommandLineToArgvW, FOLDERID_Desktop, IShellLinkW, SHGetKnownFolderPath,
     ShellLink, ASSOCF_NONE, ASSOCSTR_EXECUTABLE, KF_FLAG_DEFAULT,
@@ -128,6 +134,36 @@ pub fn associated_program(path: &Path) -> Option<String> {
 }
 
 /// Whether a process named `<stem>.exe` is running in any window station or desktop.
+/// Whether this thread is on the user's screen rather than on a hidden desktop.
+pub fn on_users_desktop() -> bool {
+    let mut name = [0u16; 128];
+    let read = unsafe {
+        GetThreadDesktop(GetCurrentThreadId()).and_then(|desktop| {
+            GetUserObjectInformationW(
+                HANDLE(desktop.0),
+                UOI_NAME,
+                Some(name.as_mut_ptr().cast()),
+                std::mem::size_of_val(&name) as u32,
+                None,
+            )
+        })
+    };
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    read.is_ok() && String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Default")
+}
+
+/// Takes a named mutex for the rest of the process; `false` when another process holds it.
+pub fn claim(name: &str) -> bool {
+    let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        match CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
+            // The handle stays open until exit.
+            Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
+            Err(_) => false,
+        }
+    }
+}
+
 pub fn process_running(stem: &str) -> bool {
     let wanted = format!("{stem}.exe");
     unsafe {
